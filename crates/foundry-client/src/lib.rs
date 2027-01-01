@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::Duration;
 
@@ -141,6 +142,7 @@ impl CredentialStore {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn service_name(app_slug: &str) -> String {
     format!("foundrykit:{app_slug}")
 }
