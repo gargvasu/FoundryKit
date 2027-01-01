@@ -1,0 +1,53 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Frontend / Node
+node_modules/
+dist/
+*.tsbuildinfo
+.stamp
+
+# Local dev state & databases
+.dev/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+backups/
+
+# Secrets & private environment config (NEVER commit)
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+secrets/
+*.p8
+AuthKey_*.p8
+*.pem
+*.key
+*.age
+*.agekey
+credentials.json
+deploy.local.*
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# AI tooling (additional safeguard; also in .git/info/exclude)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.claude/
+.gemini/
+.codex/
+.cursor/
+.agy/
