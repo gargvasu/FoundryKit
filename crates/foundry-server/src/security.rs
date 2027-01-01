@@ -182,6 +182,57 @@ pub async fn require_origin(
     next.run(request).await
 }
 
+/// Requires an exact `Origin` match on non-GET/HEAD requests for browser cookie auth,
+/// while allowing headless `Authorization: Bearer ...` API/CLI requests without an `Origin`.
+///
+/// Explicit policy:
+/// - **Both** `Cookie` and `Authorization: Bearer ...` present -> `400 Bad Request` (`ambiguous_auth`).
+/// - **Bearer only** (no `Cookie`): missing `Origin` is allowed; if `Origin` IS sent, it must match exactly.
+/// - **Cookie or unauthenticated**: exact `Origin` match is required on non-GET/HEAD requests.
+pub async fn require_origin_unless_bearer(
+    State(expected_origin): State<Arc<str>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        let headers = request.headers();
+        let has_bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().starts_with("Bearer "));
+        let has_cookie = headers.contains_key(header::COOKIE);
+        if has_bearer && has_cookie {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "ambiguous_auth",
+                "send either Cookie or Authorization: Bearer, not both",
+            )
+            .into_response();
+        }
+        let origin_header = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        if has_bearer {
+            if let Some(orig) = origin_header
+                && orig != &*expected_origin
+            {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "origin_not_allowed",
+                    "request origin is not allowed",
+                )
+                .into_response();
+            }
+        } else if origin_header != Some(&*expected_origin) {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "request origin is not allowed",
+            )
+            .into_response();
+        }
+    }
+    next.run(request).await
+}
+
 /// Requires an authenticated owner browser session cookie (used for OpenAPI/Swagger and auth management).
 pub async fn require_owner_session(
     State(shared): State<AuthShared>,

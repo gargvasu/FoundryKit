@@ -23,7 +23,7 @@ use rust_embed::{EmbeddedFile, RustEmbed};
 #[derive(RustEmbed)]
 #[folder = "../../web-template/dist/"]
 #[allow_missing = true]
-struct DefaultWebAssets;
+pub(crate) struct DefaultWebAssets;
 
 /// Builds a minimal router with `/healthz` and the embedded SPA fallback.
 pub fn router() -> Router {
