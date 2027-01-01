@@ -13,7 +13,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 foundry-auth = { path = "../../crates/foundry-auth" }
 foundry-server = { path = "../../crates/foundry-server" }
-rusqlite = { version = "0.39", default-features = false, features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tracing = "0.1"
