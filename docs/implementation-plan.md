@@ -7,8 +7,8 @@ Approved roadmap (M0–M10). DayPlan is a mandatory real production consumer in 
 | Milestone | Scope | Key Outputs | Status |
 |---|---|---|---|
 | **M0** | DayPlan audit (`94deebb`), reuse matrix, architecture, ADRs | Phase 0 docs | Complete |
-| **M1** | Core workspace (`1.100.0`), strict lints, `foundry-server` skeleton, `web-template` shell, secret & privacy scanner, `Makefile` | Single binary serving embedded SPA; `make check` green | In Progress |
-| **M2** | `rusqlite` bundled DB worker (WAL, FK, checksummed migrations, Online Backup API), `foundry-auth` extraction (passkeys, Apple `form_post`, labels/revocation, persistent hash-only sessions), `foundry-admin` (`auth emergency-reset`) | Full auth lifecycle + emergency reset tests | Pending |
+| **M1** | Core workspace (`1.100.0`), strict lints, `foundry-server` skeleton, `web-template` shell, secret & privacy scanner, `Makefile` | Single binary serving embedded SPA; `make check` green | Complete |
+| **M2** | `rusqlite` bundled DB worker (WAL, FK, checksummed migrations, Online Backup API), `foundry-auth` extraction (passkeys, Apple `form_post`, labels/revocation, persistent hash-only sessions), `foundry-admin` (`auth emergency-reset`) | Full auth lifecycle + emergency reset tests | In Progress |
 | **M3** | `foundry-storage` extraction (`byos-storage`, optional features), NFS mount check helper, `pending_object_ops` SQLite staging & recovery | Contract, failure-injection, circuit breaker & staging tests | Pending |
 | **M4** | `utoipa` + optional `utoipa-swagger-ui` (vendored, auth-protected, CSP-safe), `/api/v1/*`, request IDs, bounded in-memory rate limits (429 + `Retry-After`), scoped API keys, `foundry-client` + usable CLI binary (PKCE + RFC 8628 `--headless`, keyring + Linux fallback) | API key, CLI auth, rate-limit & OpenAPI tests | Pending |
 | **M5** | `age`-encrypted Git backup & restore scripts (cron-ready, flock, online snapshot, integrity check, compress, encrypt, push, remote verify, post-restore cred revocation), secrets conventions | Synthetic round-trip backup/restore verification | Pending |
@@ -27,4 +27,5 @@ Approved roadmap (M0–M10). DayPlan is a mandatory real production consumer in 
 
 | Milestone | Commit | Summary | Validation |
 |---|---|---|---|
-| **M0** | `eee503f` (init) | Verified DayPlan `94deebb`, initialized public repo with `PolyForm-Noncommercial-1.0.0`, local AI excludes, and approved ADRs | Docs privacy-checked |
+| **M0** | `eee503f`, `564b363` | Verified DayPlan `94deebb`, initialized public repo with `PolyForm-Noncommercial-1.0.0`, local AI excludes, secret scanner, and approved ADRs | `secrets-check: PASS` |
+| **M1** | pending | Cargo workspace (`1.100.0`), `foundry-server` skeleton, `web-template` shell (with Safari 15.8 tokens & SW), `Makefile` | 11 Rust tests, 7 Vitest tests, clippy/eslint/tsc clean, Vite build 82 ms, `secrets-check: PASS` |

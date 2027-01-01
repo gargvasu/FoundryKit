@@ -1,0 +1,200 @@
+//! Cross-cutting HTTP security headers, exact `Origin` check, and cookie helpers.
+//!
+//! Extracted and generalized from DayPlan `crates/dayplan-server/src/security.rs`
+//! (`94deebbcaaaf79d67d512f35be256eb49cdb6151`).
+
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::header::{
+    self, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HeaderValue, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::error::ApiError;
+
+/// Strict default CSP for FoundryKit applications (never weakened for Swagger UI).
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; \
+frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// Cookie and origin configuration shared by auth middleware and routes.
+#[derive(Clone, Debug)]
+pub struct CookiePolicy {
+    pub app_slug: Arc<str>,
+    pub origin: Arc<str>,
+    pub secure: bool,
+    pub session_max_age_secs: u64,
+}
+
+impl CookiePolicy {
+    #[must_use]
+    pub fn new(
+        app_slug: impl Into<Arc<str>>,
+        origin: impl Into<Arc<str>>,
+        secure: bool,
+        session_max_age_secs: u64,
+    ) -> Self {
+        Self {
+            app_slug: app_slug.into(),
+            origin: origin.into(),
+            secure,
+            session_max_age_secs,
+        }
+    }
+
+    #[must_use]
+    pub fn session_cookie_name(&self) -> String {
+        if self.secure {
+            format!("__Host-{}_session", self.app_slug)
+        } else {
+            format!("{}_session", self.app_slug)
+        }
+    }
+
+    #[must_use]
+    pub fn apple_tx_cookie_name(&self) -> String {
+        if self.secure {
+            format!("__Host-{}_apple_tx", self.app_slug)
+        } else {
+            format!("{}_apple_tx", self.app_slug)
+        }
+    }
+
+    #[must_use]
+    pub fn cookie_value<'a>(&self, headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find_map(|(k, v)| (k == name).then_some(v))
+    }
+
+    #[must_use]
+    pub fn session_token<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        let name = self.session_cookie_name();
+        self.cookie_value(headers, &name)
+    }
+
+    #[must_use]
+    pub fn set_session_cookie(&self, token: &str) -> String {
+        format!(
+            "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+            self.session_cookie_name(),
+            self.session_max_age_secs,
+            if self.secure { "; Secure" } else { "" }
+        )
+    }
+
+    #[must_use]
+    pub fn clear_session_cookie(&self) -> String {
+        format!(
+            "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+            self.session_cookie_name(),
+            if self.secure { "; Secure" } else { "" }
+        )
+    }
+
+    /// Single-use Apple transaction cookie. Uses `SameSite=None; Secure` on HTTPS so Apple's
+    /// cross-site `form_post` delivers only this cookie while the session stays `SameSite=Lax`.
+    #[must_use]
+    pub fn set_apple_tx_cookie(&self, token: &str) -> String {
+        if self.secure {
+            format!(
+                "{}={token}; Path=/; HttpOnly; SameSite=None; Secure; Max-Age=300",
+                self.apple_tx_cookie_name()
+            )
+        } else {
+            format!(
+                "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300",
+                self.apple_tx_cookie_name()
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn clear_apple_tx_cookie(&self) -> String {
+        if self.secure {
+            format!(
+                "{}=; Path=/; HttpOnly; SameSite=None; Secure; Max-Age=0",
+                self.apple_tx_cookie_name()
+            )
+        } else {
+            format!(
+                "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+                self.apple_tx_cookie_name()
+            )
+        }
+    }
+}
+
+fn is_api(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+/// Applies strict security headers to every response and `no-store` to `/api/*`.
+pub async fn response_headers(request: Request, next: Next) -> Response {
+    let api = is_api(request.uri().path());
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    h.entry(CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(CSP));
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+    h.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if api {
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// Requires an exact `Origin` match on non-GET/HEAD requests.
+/// Callers with `Authorization: Bearer ...` (non-cookie CLI/API requests) may skip this only
+/// when handled on a dedicated non-cookie API middleware path; browser cookie mutations always
+/// enforce exact `Origin`.
+pub async fn require_origin(
+    State(expected_origin): State<Arc<str>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        let ok = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == &*expected_origin);
+        if !ok {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "request origin is not allowed",
+            )
+            .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_policy_uses_host_prefix_on_https() {
+        let https = CookiePolicy::new("notes", "https://notes.example.com", true, 3600);
+        assert_eq!(https.session_cookie_name(), "__Host-notes_session");
+        assert!(https.set_session_cookie("tok").contains("Secure"));
+        assert!(https.set_session_cookie("tok").contains("HttpOnly"));
+        assert!(https.set_session_cookie("tok").contains("SameSite=Lax"));
+        assert!(https.set_apple_tx_cookie("tx").contains("SameSite=None"));
+
+        let http = CookiePolicy::new("notes", "http://localhost:8080", false, 3600);
+        assert_eq!(http.session_cookie_name(), "notes_session");
+        assert!(!http.set_session_cookie("tok").contains("Secure"));
+    }
+}
