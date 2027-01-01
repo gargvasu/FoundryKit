@@ -1,0 +1,27 @@
+{
+  "description": "Reusable, lightweight, secure foundation for building, authenticating, deploying, and operating personal single-owner full-stack applications in Rust. Provides foundational crates for auth, server, and client with WebAuthn passkeys, SQLite persistence, age-encrypted Git backups, and Bring-Your-Own-Storage support.",
+  "projectType": "Full-Stack Framework & Reusable Infrastructure for Single-Owner Applications",
+  "stack": [
+    "Rust",
+    "Axum",
+    "Tokio",
+    "Tower",
+    "SQLite",
+    "React",
+    "TypeScript",
+    "Tailwind CSS",
+    "WebAuthn",
+    "PWA",
+    "Docker",
+    "age",
+    "Vite"
+  ],
+  "highlights": [
+    "Single-user, single-owner, single-instance architecture—no multi-tenancy, public registration, or web-managed passwords. Private deployment behind Tailscale or Caddy.",
+    "Modular reusable crate foundation: foundry-auth (passkeys, Apple Sign-in, scoped API keys, emergency recovery), foundry-server (Axum runtime, transactional SQLite, tracing), and foundry-client (React/TypeScript embedded assets with Vite).",
+    "Passkey-first WebAuthn authentication with labeled passkeys, Sign in with Apple with passkey-reauth gating, scoped API keys, headless RFC 8628 CLI authorization, and host-only emergency recovery.",
+    "Authoritative local SQLite persistence with checksummed migrations, BEGIN IMMEDIATE transactional mutations, atomic audit logging, and optional Bring-Your-Own-Storage (filesystem, Nextcloud WebDAV, NFS) with resilience and circuit breakers.",
+    "Age-encrypted Git backups to dedicated private backup repositories with post-restore credential revocation, and distroless non-root Docker packaging for Linux ARM64 (Raspberry Pi 5) and AMD64 VPS deployments.",
+    "Enforced workspace linting (unsafe_code forbid, deny unwrap/expect/panic/todo/dbg/print) and strict security invariants for cookies (Secure/HttpOnly/SameSite), origin validation, state binding, and constant-time token comparison."
+  ]
+}
