@@ -6,7 +6,7 @@
 - **One successful backup = one Git commit.** Never rewrite history or force-push automatically.
 - **Mandatory `age` public-key encryption:**
   - The application host holds only the public recipient (`age1...`).
-  - Private decryption keys (`AGE-SECRET-KEY-1...`) stay strictly off-host in separate protected storage.
+  - Private decryption keys stay strictly off-host in separate protected storage.
   - Plaintext snapshots and decryption keys are never committed.
 - **Local backups on the same physical disk are NOT independent disaster recovery.**
 

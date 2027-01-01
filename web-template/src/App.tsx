@@ -1,11 +1,71 @@
+import { useEffect, useState } from 'react'
+import { LoginScreen } from '@/features/auth/LoginScreen'
+import { SetupScreen } from '@/features/auth/SetupScreen'
+import { SecuritySettings } from '@/features/settings/SecuritySettings'
+import { PwaBanner } from '@/features/shell/PwaBanner'
+import { setUnauthorizedHandler } from '@/lib/api'
+import { authApi, type AuthState } from '@/lib/authApi'
+
 export function App() {
+  const [authState, setAuthState] = useState<AuthState | null>(null)
+  const [appleAvailable, setAppleAvailable] = useState(false)
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthState('login_required')
+    })
+    const ctrl = new AbortController()
+    authApi
+      .status(ctrl.signal)
+      .then((s) => {
+        setAuthState(s.state)
+        setAppleAvailable(s.apple_login_available)
+      })
+      .catch(() => {
+        setAuthState('login_required')
+      })
+    return () => {
+      ctrl.abort()
+      setUnauthorizedHandler(null)
+    }
+  }, [])
+
+  if (authState === null) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center p-6 text-sm text-muted-foreground">
+        Loading…
+      </main>
+    )
+  }
+
   return (
-    <main className="mx-auto flex min-h-dvh max-w-xl flex-col items-center justify-center gap-3 px-6 text-center">
-      <h1 className="text-3xl font-bold tracking-tight">FoundryKit</h1>
-      <p className="text-sm text-muted-foreground">
-        Reusable single-owner Rust full-stack application shell.
-      </p>
-      <p className="text-xs text-muted-foreground">v{__APP_VERSION__}</p>
-    </main>
+    <>
+      <PwaBanner />
+      {authState === 'setup_required' && (
+        <SetupScreen
+          appName="FoundryKit"
+          onAuthenticated={(s) => {
+            setAuthState(s)
+          }}
+        />
+      )}
+      {authState === 'login_required' && (
+        <LoginScreen
+          appName="FoundryKit"
+          appleLoginAvailable={appleAvailable}
+          onAuthenticated={(s) => {
+            setAuthState(s)
+          }}
+        />
+      )}
+      {authState === 'authenticated' && (
+        <SecuritySettings
+          appName="FoundryKit"
+          onSignedOut={() => {
+            setAuthState('login_required')
+          }}
+        />
+      )}
+    </>
   )
 }

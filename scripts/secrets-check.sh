@@ -85,10 +85,13 @@ while IFS= read -r path; do
   fi
 done < <(git log --all --name-only --pretty=format: | sort -u)
 
-for marker in "BEGIN PRIVATE KEY" "BEGIN EC PRIVATE KEY" "AGE-SECRET-KEY-1"; do
+for marker in "BEGIN PRIVATE KEY" "BEGIN EC PRIVATE KEY"; do
   for commit in $(git log --all -S "$marker" --pretty=format:'%h' -- . ':!scripts/secrets-check.sh' ':!crates/*/tests/*' 2>/dev/null || true); do
     report "git history commit $commit contains sensitive marker (redacted)"
   done
+done
+for commit in $(git log --all -G "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}" --pretty=format:'%h' -- . ':!scripts/secrets-check.sh' ':!crates/*/tests/*' 2>/dev/null || true); do
+  report "git history commit $commit contains age secret key material (redacted)"
 done
 
 # 5. Optional gitleaks pass if installed locally (with --redact so secret values are never printed).

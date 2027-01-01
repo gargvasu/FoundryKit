@@ -1,12 +1,22 @@
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { App } from './App.tsx'
 
-describe('App shell', () => {
-  it('renders heading', () => {
+vi.mock('@/lib/authApi', () => ({
+  authApi: {
+    status: vi.fn().mockResolvedValue({
+      state: 'login_required',
+      apple_enabled: false,
+      apple_login_available: false,
+    }),
+  },
+}))
+
+describe('App auth gate', () => {
+  it('renders login screen when login_required', async () => {
     render(<App />)
     expect(
-      screen.getByRole('heading', { name: 'FoundryKit' }),
+      await screen.findByRole('button', { name: /Sign in with passkey/i }),
     ).toBeInTheDocument()
   })
 })
