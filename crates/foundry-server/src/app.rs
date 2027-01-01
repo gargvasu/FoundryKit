@@ -72,13 +72,14 @@ pub fn build_app_router_with<A: RustEmbed + 'static>(
             security::require_origin_unless_bearer,
         ));
 
+    let composed_doc = crate::openapi::compose_openapi(openapi_doc);
     let timeout_dur = Duration::from_secs(config.request_timeout_secs);
     crate::router_with::<A>()
         .merge(auth_api)
         .merge(app_api)
         .merge(auth_routes::cli_auth_router(shared.clone()))
         .merge(auth_routes::apple_callback_router(shared.clone()))
-        .merge(protected_docs_router(shared, openapi_doc))
+        .merge(protected_docs_router(shared, composed_doc))
         .layer(ConcurrencyLimitLayer::new(config.max_concurrency))
         .layer(middleware::from_fn(
             move |req: Request, next: Next| async move {
