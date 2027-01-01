@@ -176,12 +176,15 @@ pub fn router(shared: AuthShared) -> Router {
         .route("/device/lookup", get(device_lookup))
         .route("/device/approve", post(device_approve))
         .route("/device/deny", post(device_deny))
+        .route("/pkce/lookup", get(pkce_lookup))
         .route("/pkce/approve", post(pkce_approve))
-        .route("/cli", get(list_cli))
+        .route("/pkce/deny", post(pkce_deny))
+        .route("/cli", get(list_cli).delete(revoke_all_cli))
         .route(
             "/cli/{id}",
             get(get_cli).patch(rename_cli).delete(revoke_cli),
         )
+        .route("/cli/{id}/metadata", delete(clear_cli_meta))
         .route(
             "/installations/{installation_id}",
             delete(revoke_installation),
@@ -722,6 +725,74 @@ async fn pkce_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes
 }
 
 #[derive(Deserialize)]
+struct PkceCodeQuery {
+    code: String,
+}
+
+async fn pkce_lookup(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    Query(q): Query<PkceCodeQuery>,
+) -> Result<Json<foundry_auth::PendingDeviceInfo>, ApiError> {
+    require_owner_session(&s, &headers)?;
+    let now = now_unix_ms();
+    let info = s
+        .broker
+        .lookup_pkce(&q.code, now)
+        .ok_or_else(|| ApiError::not_found("PKCE authorization code not found or expired"))?;
+    Ok(Json(info))
+}
+
+#[derive(Deserialize)]
+struct PkceDenyBody {
+    code: String,
+}
+
+async fn pkce_deny(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    require_owner_session(&s, &headers)?;
+    let req: PkceDenyBody = parse(&body)?;
+    s.broker.deny_pkce(&req.code).map_err(map_auth_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct RevokeAllCliResponse {
+    revoked_count: usize,
+}
+
+async fn revoke_all_cli(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+) -> Result<Json<RevokeAllCliResponse>, ApiError> {
+    require_owner_session(&s, &headers)?;
+    let count = s
+        .auth
+        .db()
+        .with_conn(|c| foundry_auth::revoke_all_cli_credentials(c, now_unix_ms()))
+        .map_err(map_auth_error)?;
+    Ok(Json(RevokeAllCliResponse {
+        revoked_count: count,
+    }))
+}
+
+async fn clear_cli_meta(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_owner_session(&s, &headers)?;
+    s.auth
+        .db()
+        .with_conn(|c| foundry_auth::clear_cli_metadata(c, &id, now_unix_ms()))
+        .map_err(map_auth_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 struct PkceApproveBody {
     code: String,
     expires_at_ms: Option<u64>,
@@ -766,12 +837,21 @@ async fn pkce_exchange(State(s): State<AuthShared>, headers: HeaderMap, body: By
         Err(e) => return e.into_response(),
     };
     match s.broker.exchange_pkce(&req.code, &req.code_verifier) {
-        Ok((cli_id, token, scopes)) => Json(PkceTokenResp {
-            cli_id,
-            token,
-            scopes,
-        })
-        .into_response(),
+        Ok((cli_id, token, scopes)) => {
+            if let Err(err) = s
+                .auth
+                .db()
+                .with_conn(|c| foundry_auth::record_credential_source_ip(c, &cli_id, &key))
+            {
+                tracing::warn!(error = %err, "failed to record initial pkce source ip");
+            }
+            Json(PkceTokenResp {
+                cli_id,
+                token,
+                scopes,
+            })
+            .into_response()
+        }
         Err(e) => map_auth_error(e).into_response(),
     }
 }

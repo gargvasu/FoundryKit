@@ -199,6 +199,22 @@ export const authApi = {
     request<undefined>('POST', '/v1/auth/device/deny', {
       user_code: userCode,
     }),
+  lookupPkce: (code: string) =>
+    request<PendingDeviceInfo>(
+      'GET',
+      `/v1/auth/pkce/lookup?code=${encodeURIComponent(code)}`,
+    ),
+  approvePkce: (code: string) =>
+    request<{ cli_id: string }>('POST', '/v1/auth/pkce/approve', { code }),
+  denyPkce: (code: string) =>
+    request<undefined>('POST', '/v1/auth/pkce/deny', { code }),
+  revokeAllCli: () =>
+    request<{ revoked_count: number }>('DELETE', '/v1/auth/cli'),
+  clearCliMetadata: (id: string) =>
+    request<undefined>(
+      'DELETE',
+      `/v1/auth/cli/${encodeURIComponent(id)}/metadata`,
+    ),
   audit: (limit = 30, signal?: AbortSignal) =>
     request<AuditEvent[]>(
       'GET',

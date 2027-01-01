@@ -60,8 +60,19 @@ export function App() {
         />
       )}
       {authState === 'authenticated' &&
-        (window.location.pathname === '/auth/device' ? (
+        (window.location.pathname === '/auth/device' ||
+        window.location.pathname === '/auth/authorize' ? (
           <DeviceAuthPage appName="FoundryKit" />
+        ) : window.location.pathname === '/auth/success' ? (
+          <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col justify-center gap-4 p-6 text-center">
+            <h1 className="text-2xl font-bold">Authorization complete</h1>
+            <p className="text-sm text-muted-foreground">
+              You can close this tab and return to your application or terminal.
+            </p>
+            <a href="/" className="text-sm font-medium text-tint underline">
+              Back to FoundryKit
+            </a>
+          </main>
         ) : (
           <SecuritySettings
             appName="FoundryKit"
