@@ -98,8 +98,13 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         .build()
         .unwrap();
 
-    // OpenAPI and Swagger UI are protected behind owner auth.
-    for path in ["/api/v1/openapi.json", "/api/v1/docs/"] {
+    // OpenAPI (and optional Swagger UI) are protected behind owner auth.
+    let protected_paths: &[&str] = if cfg!(feature = "swagger-ui") {
+        &["/api/v1/openapi.json", "/api/v1/docs/"]
+    } else {
+        &["/api/v1/openapi.json"]
+    };
+    for path in protected_paths {
         let (st, hdrs, _) = req(&base, &http, reqwest::Method::GET, path, None, None, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED, "{path}");
         let csp = hdrs[header::CONTENT_SECURITY_POLICY].to_str().unwrap();

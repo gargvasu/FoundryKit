@@ -90,7 +90,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 foundry-auth = ${AUTH_DEP}
 foundry-server = ${SERVER_DEP}
 foundry-client = ${CLIENT_DEP}
-rusqlite = { version = "0.39", default-features = false, features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tracing = "0.1"

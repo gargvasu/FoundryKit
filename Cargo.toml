@@ -24,7 +24,7 @@ pkcs8 = { version = "0.11", default-features = false, features = ["pem", "std"] 
 quick-xml = "0.43"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rsa = { version = "0.10", default-features = false, features = ["std"] }
-rusqlite = { version = "0.39", default-features = false, features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 rust-embed = "8"
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = "1"
