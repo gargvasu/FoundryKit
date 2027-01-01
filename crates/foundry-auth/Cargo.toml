@@ -1,0 +1,33 @@
+[package]
+name = "foundry-auth"
+description = "SQLite-backed single-owner authentication: passkeys, Sign in with Apple, sessions, scoped keys, and emergency recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+p256.workspace = true
+pkcs8.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+webauthn-rs.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+webauthn-authenticator-rs.workspace = true
+
+[lints]
+workspace = true

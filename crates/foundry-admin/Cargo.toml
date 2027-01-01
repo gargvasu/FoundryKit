@@ -1,0 +1,18 @@
+[package]
+name = "foundry-admin"
+description = "Host-only administrative CLI for emergency authentication recovery and SQLite backup verification."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "foundry-admin"
+path = "src/main.rs"
+
+[dependencies]
+foundry-auth.workspace = true
+
+[lints]
+workspace = true
