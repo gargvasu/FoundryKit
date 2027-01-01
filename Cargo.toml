@@ -13,6 +13,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 # Keep default features off and enable only what is used.
 [workspace.dependencies]
 foundry-auth = { path = "crates/foundry-auth" }
+foundry-client = { path = "crates/foundry-client" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = "1"
@@ -35,6 +36,8 @@ tower = { version = "0.5", default-features = false, features = ["util", "limit"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "json"] }
 url = "2"
+utoipa = { version = "5", default-features = false, features = ["axum_extras", "macros"] }
+utoipa-swagger-ui = { version = "9", features = ["axum"] }
 webauthn-rs = { version = "0.6", default-features = false }
 webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 

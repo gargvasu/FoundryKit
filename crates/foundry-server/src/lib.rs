@@ -3,10 +3,14 @@
 //! Extracted and generalized from DayPlan (`94deebbcaaaf79d67d512f35be256eb49cdb6151`):
 //! `crates/dayplan-server/src/{lib,config,error,healthcheck,security}.rs`.
 
+pub mod app;
+pub mod auth_routes;
 pub mod config;
 pub mod error;
 pub mod healthcheck;
 pub mod observability;
+pub mod openapi;
+pub mod ratelimit;
 pub mod security;
 
 use axum::Router;

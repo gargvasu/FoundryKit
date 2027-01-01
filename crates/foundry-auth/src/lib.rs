@@ -13,6 +13,7 @@ pub mod random;
 pub mod setup;
 pub mod staging;
 pub mod store;
+pub mod tokens;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,6 +37,12 @@ pub use store::{
     ABSOLUTE_TIMEOUT_MS, AppleIdentity, EmergencyResetOutcome, IDLE_TIMEOUT_MS, MAX_PASSKEYS,
     MAX_SESSIONS, PasskeySummary, REAUTH_TTL_MS, SessionSummary, emergency_reset,
     revoke_all_tokens_after_restore,
+};
+pub use tokens::{
+    ApiKeySummary, CliSummary, CredentialKind, DeviceAuthStarted, DevicePollResult,
+    EphemeralAuthBroker, IssuedApiKey, PendingDeviceInfo, VerifiedCredential, create_api_key,
+    list_api_keys, list_cli_installations, pkce_s256_challenge, revoke_api_key,
+    revoke_cli_installation, rotate_api_key, verify_bearer_token,
 };
 pub use webauthn_rs::prelude::{
     CreationChallengeResponse as CreationOptions, PublicKeyCredential as AssertionCredential,

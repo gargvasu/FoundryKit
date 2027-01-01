@@ -1,0 +1,935 @@
+//! Scoped API keys, CLI installations, RFC 8628 device authorization, and PKCE verification.
+//!
+//! Only SHA-256 verification digests are stored in SQLite. Approved device tokens are handed
+//! off once via a bounded in-memory pickup map and never written in plaintext to the database.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::audit::{self, ActorKind, NewAuditEvent};
+use crate::store::{i64_ms, sanitize_label, sha256, u64_ms};
+use crate::{AuthError, random, setup};
+
+pub const DEVICE_CODE_TTL_MS: u64 = 10 * 60 * 1000;
+pub const DEVICE_POLL_INTERVAL_SECS: u64 = 5;
+pub const MAX_PENDING_DEVICE_PICKUPS: usize = 32;
+pub const PKCE_TTL: Duration = Duration::from_secs(5 * 60);
+pub const MAX_PENDING_PKCE: usize = 16;
+
+/// Kind of machine credential verified from an `Authorization: Bearer ...` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    ApiKey,
+    Cli,
+}
+
+/// Verified non-browser credential identity (derived strictly server-side).
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedCredential {
+    pub kind: CredentialKind,
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+}
+
+impl VerifiedCredential {
+    #[must_use]
+    pub fn has_scope(&self, required: &str) -> bool {
+        self.scopes.iter().any(|s| s == required)
+    }
+}
+
+/// Public metadata for an API key (never includes token secret or hash).
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKeySummary {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// Returned exactly once when an API key is created or rotated.
+#[derive(Debug, Clone, Serialize)]
+pub struct IssuedApiKey {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+    pub token: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Public metadata for an authorized CLI installation.
+#[derive(Debug, Clone, Serialize)]
+pub struct CliSummary {
+    pub id: String,
+    pub device_label: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// RFC 8628 device authorization start response.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceAuthStarted {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+}
+
+/// RFC 8628 device authorization poll outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DevicePollResult {
+    AuthorizationPending,
+    AccessDenied,
+    ExpiredToken,
+    Approved {
+        cli_id: String,
+        token: String,
+        scopes: Vec<String>,
+    },
+}
+
+/// Details shown to the owner when approving a device authorization code.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingDeviceInfo {
+    pub device_label: String,
+    pub scopes: Vec<String>,
+    pub expires_at_ms: u64,
+}
+
+fn generate_prefixed_token(prefix: &str, id_hex: &str) -> Result<String, AuthError> {
+    let secret = random::bytes::<32>()?;
+    Ok(format!(
+        "{prefix}_{id_hex}_{}",
+        URL_SAFE_NO_PAD.encode(secret)
+    ))
+}
+
+fn normalize_scopes(scopes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = scopes
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+        })
+        .take(32)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Creates a new scoped API key. Returns the plaintext secret once.
+///
+/// # Errors
+/// [`AuthError::Store`] or [`AuthError::Internal`].
+pub fn create_api_key(
+    conn: &Connection,
+    label: &str,
+    scopes: &[String],
+    expires_at_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<IssuedApiKey, AuthError> {
+    let id_hex = random::token::<8>()?;
+    let id = format!("ak_{id_hex}");
+    let clean_label = sanitize_label(label, "API key");
+    let clean_scopes = normalize_scopes(scopes);
+    let scopes_json = serde_json::to_string(&clean_scopes).map_err(|_| AuthError::Internal)?;
+    let token = generate_prefixed_token("fk", &id_hex)?;
+    let hash = sha256(&token);
+
+    conn.execute(
+        "INSERT INTO api_keys (id, label, token_hash, scopes_json, created_at_ms, expires_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            id,
+            clean_label,
+            hash.as_slice(),
+            scopes_json,
+            i64_ms(now_ms),
+            expires_at_ms.map(i64_ms),
+        ],
+    )
+    .map_err(|e| AuthError::Store(format!("api_key insert: {e}")))?;
+
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "api_key.create",
+            target: Some(&id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: Some(&scopes_json),
+        },
+    )?;
+
+    Ok(IssuedApiKey {
+        id,
+        label: clean_label,
+        scopes: clean_scopes,
+        token,
+        expires_at_ms,
+    })
+}
+
+/// Rotates an API key's secret atomically (old token stops working immediately).
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn rotate_api_key(conn: &Connection, id: &str, now_ms: u64) -> Result<IssuedApiKey, AuthError> {
+    let row: Option<(String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT label, scopes_json, expires_at_ms FROM api_keys WHERE id = ?1 AND revoked_at_ms IS NULL",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| AuthError::Store(format!("api_key rotate read: {e}")))?;
+    let Some((label, scopes_json, exp)) = row else {
+        return Err(AuthError::NotFound);
+    };
+    let id_hex = random::token::<8>()?;
+    let token = generate_prefixed_token("fk", &id_hex)?;
+    let hash = sha256(&token);
+    conn.execute(
+        "UPDATE api_keys SET token_hash = ?1 WHERE id = ?2",
+        params![hash.as_slice(), id],
+    )
+    .map_err(|e| AuthError::Store(format!("api_key rotate update: {e}")))?;
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "api_key.rotate",
+            target: Some(id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )?;
+    let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+    Ok(IssuedApiKey {
+        id: id.to_owned(),
+        label,
+        scopes,
+        token,
+        expires_at_ms: exp.map(u64_ms),
+    })
+}
+
+/// Lists all API keys (active and revoked metadata).
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn list_api_keys(conn: &Connection) -> Result<Vec<ApiKeySummary>, AuthError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
+             FROM api_keys ORDER BY created_at_ms DESC",
+        )
+        .map_err(|e| AuthError::Store(format!("api_key list prepare: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let scopes_json: String = r.get(2)?;
+            Ok(ApiKeySummary {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
+                created_at_ms: u64_ms(r.get(3)?),
+                last_used_at_ms: r.get::<_, Option<i64>>(4)?.map(u64_ms),
+                expires_at_ms: r.get::<_, Option<i64>>(5)?.map(u64_ms),
+                revoked_at_ms: r.get::<_, Option<i64>>(6)?.map(u64_ms),
+            })
+        })
+        .map_err(|e| AuthError::Store(format!("api_key list query: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| AuthError::Store(format!("api_key list row: {e}")))?);
+    }
+    Ok(out)
+}
+
+/// Revokes an API key.
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn revoke_api_key(conn: &Connection, id: &str, now_ms: u64) -> Result<(), AuthError> {
+    let changed = conn
+        .execute(
+            "UPDATE api_keys SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
+            params![i64_ms(now_ms), id],
+        )
+        .map_err(|e| AuthError::Store(format!("api_key revoke: {e}")))?;
+    if changed == 0 {
+        return Err(AuthError::NotFound);
+    }
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "api_key.revoke",
+            target: Some(id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )
+}
+
+/// Lists all CLI installations.
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn list_cli_installations(conn: &Connection) -> Result<Vec<CliSummary>, AuthError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, device_label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
+             FROM cli_installations ORDER BY created_at_ms DESC",
+        )
+        .map_err(|e| AuthError::Store(format!("cli list prepare: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let scopes_json: String = r.get(2)?;
+            Ok(CliSummary {
+                id: r.get(0)?,
+                device_label: r.get(1)?,
+                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
+                created_at_ms: u64_ms(r.get(3)?),
+                last_used_at_ms: r.get::<_, Option<i64>>(4)?.map(u64_ms),
+                expires_at_ms: r.get::<_, Option<i64>>(5)?.map(u64_ms),
+                revoked_at_ms: r.get::<_, Option<i64>>(6)?.map(u64_ms),
+            })
+        })
+        .map_err(|e| AuthError::Store(format!("cli list query: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| AuthError::Store(format!("cli list row: {e}")))?);
+    }
+    Ok(out)
+}
+
+/// Revokes a CLI installation.
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn revoke_cli_installation(conn: &Connection, id: &str, now_ms: u64) -> Result<(), AuthError> {
+    let changed = conn
+        .execute(
+            "UPDATE cli_installations SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
+            params![i64_ms(now_ms), id],
+        )
+        .map_err(|e| AuthError::Store(format!("cli revoke: {e}")))?;
+    if changed == 0 {
+        return Err(AuthError::NotFound);
+    }
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "cli.revoke",
+            target: Some(id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )
+}
+
+/// Verifies a Bearer API key or CLI token in constant time against SHA-256 digests in SQLite.
+///
+/// # Errors
+/// [`AuthError::Store`] on DB error; returns `Ok(None)` for unknown/expired/revoked tokens.
+pub fn verify_bearer_token(
+    conn: &Connection,
+    token: &str,
+    now_ms: u64,
+) -> Result<Option<VerifiedCredential>, AuthError> {
+    if token.len() < 24 || token.len() > 256 {
+        return Ok(None);
+    }
+    let (table, kind) = if token.starts_with("fk_") {
+        ("api_keys", CredentialKind::ApiKey)
+    } else if token.starts_with("fc_") {
+        ("cli_installations", CredentialKind::Cli)
+    } else {
+        return Ok(None);
+    };
+    let label_col = if kind == CredentialKind::ApiKey {
+        "label"
+    } else {
+        "device_label"
+    };
+    let hash = sha256(token);
+    let sql = format!(
+        "SELECT id, {label_col}, token_hash, scopes_json, expires_at_ms, last_used_at_ms
+         FROM {table} WHERE token_hash = ?1 AND revoked_at_ms IS NULL"
+    );
+    struct Row {
+        id: String,
+        label: String,
+        token_hash: Vec<u8>,
+        scopes_json: String,
+        expires_at: Option<i64>,
+        last_used: Option<i64>,
+    }
+    let row: Option<Row> = conn
+        .query_row(&sql, params![hash.as_slice()], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                token_hash: r.get(2)?,
+                scopes_json: r.get(3)?,
+                expires_at: r.get(4)?,
+                last_used: r.get(5)?,
+            })
+        })
+        .optional()
+        .map_err(|e| AuthError::Store(format!("bearer lookup: {e}")))?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    if r.token_hash.len() != 32 || !bool::from(r.token_hash.as_slice().ct_eq(&hash)) {
+        return Ok(None);
+    }
+    if let Some(exp) = r.expires_at
+        && now_ms >= u64_ms(exp)
+    {
+        return Ok(None);
+    }
+    if r.last_used
+        .is_none_or(|t| now_ms.saturating_sub(u64_ms(t)) > 60_000)
+        && let Err(err) = conn.execute(
+            &format!("UPDATE {table} SET last_used_at_ms = ?1 WHERE id = ?2"),
+            params![i64_ms(now_ms), r.id],
+        )
+    {
+        tracing::warn!(error = %err, "failed to update credential last_used_at");
+    }
+    let scopes: Vec<String> = serde_json::from_str(&r.scopes_json).unwrap_or_default();
+    Ok(Some(VerifiedCredential {
+        kind,
+        id: r.id,
+        label: r.label,
+        scopes,
+    }))
+}
+
+struct DevicePickup {
+    created_at: Instant,
+    cli_id: String,
+    token: String,
+    scopes: Vec<String>,
+}
+
+struct PkceEntry {
+    created_at: Instant,
+    challenge: String,
+    device_label: String,
+    scopes: Vec<String>,
+    issued: Option<(String, String, Vec<String>)>,
+}
+
+/// In-memory one-time token handoff for RFC 8628 device auth and PKCE browser login.
+/// Ensures plaintext CLI tokens never touch SQLite on disk.
+#[derive(Default)]
+pub struct EphemeralAuthBroker {
+    device_pickups: Mutex<HashMap<[u8; 32], DevicePickup>>,
+    pkce_requests: Mutex<HashMap<String, PkceEntry>>,
+}
+
+impl std::fmt::Debug for EphemeralAuthBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EphemeralAuthBroker(..)")
+    }
+}
+
+impl EphemeralAuthBroker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts an RFC 8628 device authorization request (persists only hashes in SQLite).
+    ///
+    /// # Errors
+    /// [`AuthError::Store`] or [`AuthError::Internal`].
+    pub fn start_device_auth(
+        &self,
+        conn: &Connection,
+        device_label: &str,
+        scopes: &[String],
+        now_ms: u64,
+    ) -> Result<DeviceAuthStarted, AuthError> {
+        let device_code = random::token::<32>()?;
+        let raw_user = setup::generate_setup_code()?;
+        let user_code = format!("{}-{}", &raw_user[..4], &raw_user[6..10]);
+        let d_hash = sha256(&device_code);
+        let u_hash = setup::hash_code(&user_code);
+        let clean_label = sanitize_label(device_label, "CLI device");
+        let clean_scopes = normalize_scopes(scopes);
+        let scopes_json = serde_json::to_string(&clean_scopes).map_err(|_| AuthError::Internal)?;
+        let expires = now_ms.saturating_add(DEVICE_CODE_TTL_MS);
+
+        conn.execute(
+            "DELETE FROM device_auth_requests WHERE expires_at_ms < ?1",
+            params![i64_ms(now_ms)],
+        )
+        .map_err(|e| AuthError::Store(format!("device auth prune: {e}")))?;
+        conn.execute(
+            "INSERT INTO device_auth_requests
+             (device_code_hash, user_code_hash, device_label, scopes_json, status, created_at_ms, expires_at_ms, interval_secs)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7)",
+            params![
+                d_hash.as_slice(),
+                u_hash.as_slice(),
+                clean_label,
+                scopes_json,
+                i64_ms(now_ms),
+                i64_ms(expires),
+                i64_ms(DEVICE_POLL_INTERVAL_SECS),
+            ],
+        )
+        .map_err(|e| AuthError::Store(format!("device auth insert: {e}")))?;
+
+        Ok(DeviceAuthStarted {
+            device_code,
+            user_code,
+            expires_in_secs: DEVICE_CODE_TTL_MS / 1000,
+            interval_secs: DEVICE_POLL_INTERVAL_SECS,
+        })
+    }
+
+    /// Looks up a pending device authorization by user code (for owner approval UI).
+    ///
+    /// # Errors
+    /// [`AuthError::Store`].
+    pub fn lookup_device_by_user_code(
+        &self,
+        conn: &Connection,
+        user_code: &str,
+        now_ms: u64,
+    ) -> Result<Option<PendingDeviceInfo>, AuthError> {
+        let u_hash = setup::hash_code(user_code);
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT device_label, scopes_json, expires_at_ms FROM device_auth_requests
+                 WHERE user_code_hash = ?1 AND status = 'pending' AND expires_at_ms > ?2",
+                params![u_hash.as_slice(), i64_ms(now_ms)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| AuthError::Store(format!("device lookup: {e}")))?;
+        Ok(
+            row.map(|(device_label, scopes_json, exp)| PendingDeviceInfo {
+                device_label,
+                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
+                expires_at_ms: u64_ms(exp),
+            }),
+        )
+    }
+
+    /// Owner approves a pending device authorization code, minting a scoped CLI token.
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`] or [`AuthError::Store`].
+    pub fn approve_device_auth(
+        &self,
+        conn: &Connection,
+        user_code: &str,
+        expires_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<String, AuthError> {
+        let u_hash = setup::hash_code(user_code);
+        struct ReqRow {
+            device_hash: Vec<u8>,
+            device_label: String,
+            scopes_json: String,
+        }
+        let row: Option<ReqRow> = conn
+            .query_row(
+                "SELECT device_code_hash, device_label, scopes_json FROM device_auth_requests
+                 WHERE user_code_hash = ?1 AND status = 'pending' AND expires_at_ms > ?2",
+                params![u_hash.as_slice(), i64_ms(now_ms)],
+                |r| {
+                    Ok(ReqRow {
+                        device_hash: r.get(0)?,
+                        device_label: r.get(1)?,
+                        scopes_json: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| AuthError::Store(format!("device approve read: {e}")))?;
+        let Some(req) = row else {
+            return Err(AuthError::NotFound);
+        };
+        let id_hex = random::token::<8>()?;
+        let cli_id = format!("cli_{id_hex}");
+        let token = generate_prefixed_token("fc", &id_hex)?;
+        let token_hash = sha256(&token);
+        let scopes: Vec<String> = serde_json::from_str(&req.scopes_json).unwrap_or_default();
+
+        conn.execute(
+            "INSERT INTO cli_installations (id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                cli_id,
+                req.device_label,
+                token_hash.as_slice(),
+                req.scopes_json,
+                i64_ms(now_ms),
+                expires_at_ms.map(i64_ms),
+            ],
+        )
+        .map_err(|e| AuthError::Store(format!("cli insert: {e}")))?;
+        conn.execute(
+            "UPDATE device_auth_requests SET status = 'approved', cli_id = ?1 WHERE user_code_hash = ?2",
+            params![cli_id, u_hash.as_slice()],
+        )
+        .map_err(|e| AuthError::Store(format!("device mark approved: {e}")))?;
+        audit::record(
+            conn,
+            &NewAuditEvent {
+                ts_ms: now_ms,
+                actor_kind: ActorKind::Browser,
+                actor_id: Some("owner"),
+                action: "cli.authorize",
+                target: Some(&cli_id),
+                outcome: "ok",
+                request_id: None,
+                detail_json: Some(&req.scopes_json),
+            },
+        )?;
+
+        let Ok(d_arr): Result<[u8; 32], _> = req.device_hash.try_into() else {
+            return Err(AuthError::Store("corrupt device hash".into()));
+        };
+        let mut pickups = self
+            .device_pickups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        pickups
+            .retain(|_, p| now.saturating_duration_since(p.created_at) < Duration::from_secs(600));
+        while pickups.len() >= MAX_PENDING_DEVICE_PICKUPS {
+            let oldest = pickups
+                .iter()
+                .min_by_key(|(_, p)| p.created_at)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => {
+                    pickups.remove(&k);
+                }
+                None => break,
+            }
+        }
+        pickups.insert(
+            d_arr,
+            DevicePickup {
+                created_at: now,
+                cli_id: cli_id.clone(),
+                token,
+                scopes,
+            },
+        );
+        Ok(cli_id)
+    }
+
+    /// Owner denies a pending device authorization code.
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`] or [`AuthError::Store`].
+    pub fn deny_device_auth(&self, conn: &Connection, user_code: &str) -> Result<(), AuthError> {
+        let u_hash = setup::hash_code(user_code);
+        let changed = conn
+            .execute(
+                "UPDATE device_auth_requests SET status = 'denied' WHERE user_code_hash = ?1 AND status = 'pending'",
+                params![u_hash.as_slice()],
+            )
+            .map_err(|e| AuthError::Store(format!("device deny: {e}")))?;
+        if changed == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Polls a device authorization request (single-use token delivery).
+    ///
+    /// # Errors
+    /// [`AuthError::Store`].
+    pub fn poll_device_auth(
+        &self,
+        conn: &Connection,
+        device_code: &str,
+        now_ms: u64,
+    ) -> Result<DevicePollResult, AuthError> {
+        let d_hash = sha256(device_code);
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT status, expires_at_ms FROM device_auth_requests WHERE device_code_hash = ?1",
+                params![d_hash.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AuthError::Store(format!("device poll: {e}")))?;
+        let Some((status, exp)) = row else {
+            return Ok(DevicePollResult::ExpiredToken);
+        };
+        if now_ms >= u64_ms(exp) {
+            return Ok(DevicePollResult::ExpiredToken);
+        }
+        match status.as_str() {
+            "pending" => Ok(DevicePollResult::AuthorizationPending),
+            "denied" | "revoked" => Ok(DevicePollResult::AccessDenied),
+            "approved" => {
+                let pickup = self
+                    .device_pickups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&d_hash);
+                let Some(DevicePickup {
+                    cli_id,
+                    token,
+                    scopes,
+                    ..
+                }) = pickup
+                else {
+                    return Ok(DevicePollResult::ExpiredToken);
+                };
+                conn.execute(
+                    "UPDATE device_auth_requests SET status = 'consumed' WHERE device_code_hash = ?1",
+                    params![d_hash.as_slice()],
+                )
+                .map_err(|e| AuthError::Store(format!("device consume: {e}")))?;
+                Ok(DevicePollResult::Approved {
+                    cli_id,
+                    token,
+                    scopes,
+                })
+            }
+            _ => Ok(DevicePollResult::ExpiredToken),
+        }
+    }
+
+    /// Starts a PKCE (S256) browser authorization transaction and returns the one-time auth code.
+    ///
+    /// # Errors
+    /// [`AuthError::Internal`] or [`AuthError::Config`].
+    pub fn start_pkce(
+        &self,
+        code_challenge: &str,
+        device_label: &str,
+        scopes: &[String],
+    ) -> Result<String, AuthError> {
+        if code_challenge.len() < 43 || code_challenge.len() > 128 {
+            return Err(AuthError::Config("invalid PKCE code_challenge".into()));
+        }
+        let code = random::token::<24>()?;
+        let mut map = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        map.retain(|_, p| now.saturating_duration_since(p.created_at) < PKCE_TTL);
+        if map.len() >= MAX_PENDING_PKCE {
+            return Err(AuthError::Locked);
+        }
+        map.insert(
+            code.clone(),
+            PkceEntry {
+                created_at: now,
+                challenge: code_challenge.to_owned(),
+                device_label: sanitize_label(device_label, "CLI device"),
+                scopes: normalize_scopes(scopes),
+                issued: None,
+            },
+        );
+        Ok(code)
+    }
+
+    /// Approves a pending PKCE code (called from authenticated owner browser session).
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`] or [`AuthError::Store`].
+    pub fn approve_pkce(
+        &self,
+        conn: &Connection,
+        code: &str,
+        expires_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<String, AuthError> {
+        let mut map = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(PkceEntry {
+            device_label,
+            scopes,
+            issued,
+            ..
+        }) = map.get_mut(code)
+        else {
+            return Err(AuthError::NotFound);
+        };
+        let id_hex = random::token::<8>()?;
+        let cli_id = format!("cli_{id_hex}");
+        let token = generate_prefixed_token("fc", &id_hex)?;
+        let token_hash = sha256(&token);
+        let scopes_json = serde_json::to_string(scopes).map_err(|_| AuthError::Internal)?;
+
+        conn.execute(
+            "INSERT INTO cli_installations (id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                cli_id,
+                device_label.as_str(),
+                token_hash.as_slice(),
+                scopes_json,
+                i64_ms(now_ms),
+                expires_at_ms.map(i64_ms),
+            ],
+        )
+        .map_err(|e| AuthError::Store(format!("pkce cli insert: {e}")))?;
+        *issued = Some((cli_id.clone(), token, scopes.clone()));
+        Ok(cli_id)
+    }
+
+    /// Exchanges a PKCE authorization code with S256 `code_verifier` (single-use).
+    ///
+    /// # Errors
+    /// [`AuthError::VerificationFailed`] on wrong verifier, expired, or unapproved code.
+    pub fn exchange_pkce(
+        &self,
+        code: &str,
+        code_verifier: &str,
+    ) -> Result<(String, String, Vec<String>), AuthError> {
+        let entry = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(code);
+        let Some(PkceEntry {
+            created_at: at,
+            challenge: expected_challenge,
+            issued: Some(issued),
+            ..
+        }) = entry
+        else {
+            return Err(AuthError::VerificationFailed);
+        };
+        if Instant::now().saturating_duration_since(at) >= PKCE_TTL {
+            return Err(AuthError::VerificationFailed);
+        }
+        let digest = Sha256::digest(code_verifier.as_bytes());
+        let computed = URL_SAFE_NO_PAD.encode(digest);
+        if !bool::from(computed.as_bytes().ct_eq(expected_challenge.as_bytes())) {
+            return Err(AuthError::VerificationFailed);
+        }
+        Ok(issued)
+    }
+}
+
+/// Convenience wrapper for computing PKCE S256 challenge from a verifier.
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::SharedDb;
+    use crate::now_unix_ms;
+
+    #[test]
+    fn api_key_create_verify_rotate_revoke() {
+        let db = SharedDb::in_memory().unwrap();
+        let now = now_unix_ms();
+        db.with_conn(|c| {
+            let issued = create_api_key(c, "Automation", &["notes:read".into()], None, now)?;
+            let v = verify_bearer_token(c, &issued.token, now)?.unwrap();
+            assert_eq!(v.kind, CredentialKind::ApiKey);
+            assert!(v.has_scope("notes:read"));
+            assert!(!v.has_scope("notes:write"));
+
+            let rotated = rotate_api_key(c, &issued.id, now + 1)?;
+            assert!(verify_bearer_token(c, &issued.token, now + 1)?.is_none());
+            assert!(verify_bearer_token(c, &rotated.token, now + 1)?.is_some());
+
+            revoke_api_key(c, &issued.id, now + 2)?;
+            assert!(verify_bearer_token(c, &rotated.token, now + 2)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn device_auth_and_pkce_flows_are_single_use() {
+        let db = SharedDb::in_memory().unwrap();
+        let broker = EphemeralAuthBroker::new();
+        let now = now_unix_ms();
+
+        db.with_conn(|c| {
+            let started = broker.start_device_auth(c, "MyCLI", &["read".into()], now)?;
+            assert!(matches!(
+                broker.poll_device_auth(c, &started.device_code, now)?,
+                DevicePollResult::AuthorizationPending
+            ));
+            assert!(
+                broker
+                    .lookup_device_by_user_code(c, &started.user_code, now)?
+                    .is_some()
+            );
+            broker.approve_device_auth(c, &started.user_code, None, now + 1)?;
+            let approved = broker.poll_device_auth(c, &started.device_code, now + 2)?;
+            let DevicePollResult::Approved { token, .. } = approved else {
+                panic!("expected approved");
+            };
+            assert!(verify_bearer_token(c, &token, now + 3)?.is_some());
+            // Second poll cannot retrieve the token again.
+            assert!(matches!(
+                broker.poll_device_auth(c, &started.device_code, now + 4)?,
+                DevicePollResult::ExpiredToken
+            ));
+
+            // PKCE S256 check
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+            let challenge = pkce_s256_challenge(verifier);
+            let code = broker.start_pkce(&challenge, "LaptopCLI", &["read".into()])?;
+            broker.approve_pkce(c, &code, None, now + 5)?;
+            let (_, tok2, _) = broker.exchange_pkce(&code, verifier)?;
+            assert!(verify_bearer_token(c, &tok2, now + 6)?.is_some());
+            assert!(broker.exchange_pkce(&code, verifier).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+}

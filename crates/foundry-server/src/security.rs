@@ -14,7 +14,9 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::auth_routes::AuthShared;
 use crate::error::ApiError;
+use std::time::Instant;
 
 /// Strict default CSP for FoundryKit applications (never weakened for Swagger UI).
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
@@ -176,6 +178,44 @@ pub async fn require_origin(
             )
             .into_response();
         }
+    }
+    next.run(request).await
+}
+
+/// Requires an authenticated owner browser session cookie (used for OpenAPI/Swagger and auth management).
+pub async fn require_owner_session(
+    State(shared): State<AuthShared>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if shared.verify_session(request.headers()).is_none() {
+        return ApiError::unauthorized().into_response();
+    }
+    next.run(request).await
+}
+
+/// Accepts either an authenticated owner browser session cookie OR a scoped Bearer API key / CLI token.
+/// Applies bounded per-credential rate limiting and injects verified actor info into extensions.
+pub async fn require_session_or_bearer(
+    State(shared): State<AuthShared>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let rate_key = if let Some(cred) = shared.verify_bearer(request.headers()) {
+        let key = format!("cred:{}", cred.id);
+        request.extensions_mut().insert(cred);
+        key
+    } else if let Some(session) = shared.verify_session(request.headers()) {
+        format!("sess:{}", &session[..session.len().min(12)])
+    } else {
+        return ApiError::unauthorized().into_response();
+    };
+    if let Err(retry_secs) = shared.api_limiter.check(&rate_key, Instant::now()) {
+        let mut resp = ApiError::too_many_requests("API rate limit exceeded").into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
     }
     next.run(request).await
 }
