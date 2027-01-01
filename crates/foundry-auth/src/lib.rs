@@ -11,6 +11,7 @@ pub mod db;
 mod error;
 pub mod random;
 pub mod setup;
+pub mod staging;
 pub mod store;
 
 use std::collections::HashMap;

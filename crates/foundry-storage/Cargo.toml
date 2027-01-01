@@ -1,0 +1,46 @@
+[package]
+name = "foundry-storage"
+description = "Optional bring-your-own-storage: local filesystem, Nextcloud WebDAV (feature-gated), resilience, and immutable revisions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = ["webdav"]
+webdav = ["dep:percent-encoding", "dep:quick-xml", "dep:reqwest"]
+
+[dependencies]
+bytes.workspace = true
+percent-encoding = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+
+[[test]]
+name = "webdav_mock"
+required-features = ["webdav"]
+
+[[test]]
+name = "webdav_failures"
+required-features = ["webdav"]
+
+[[test]]
+name = "nextcloud_live"
+required-features = ["webdav"]
+
+[[example]]
+name = "storage_bench"
+required-features = ["webdav"]
+
+[lints]
+workspace = true
