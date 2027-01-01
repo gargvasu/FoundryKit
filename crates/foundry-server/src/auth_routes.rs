@@ -524,6 +524,8 @@ struct DeviceStartBody {
     device_label: String,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    metadata: Option<foundry_auth::ClientMetadata>,
 }
 
 async fn device_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes) -> Response {
@@ -537,8 +539,13 @@ async fn device_start(State(s): State<AuthShared>, headers: HeaderMap, body: Byt
     };
     let now = now_unix_ms();
     match s.auth.db().with_conn(|c| {
-        s.broker
-            .start_device_auth(c, &req.device_label, &req.scopes, now)
+        s.broker.start_device_auth_with_metadata(
+            c,
+            &req.device_label,
+            &req.scopes,
+            req.metadata.as_ref(),
+            now,
+        )
     }) {
         Ok(started) => Json(started).into_response(),
         Err(e) => map_auth_error(e).into_response(),
@@ -570,6 +577,17 @@ async fn device_poll(State(s): State<AuthShared>, headers: HeaderMap, body: Byte
             Json(DevicePollResult::AuthorizationPending),
         )
             .into_response(),
+        Ok(DevicePollResult::SlowDown) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(DevicePollResult::SlowDown),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&tokens::DEVICE_POLL_INTERVAL_SECS.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
         Ok(other) => Json(other).into_response(),
         Err(e) => map_auth_error(e).into_response(),
     }
@@ -646,6 +664,8 @@ struct PkceStartBody {
     device_label: String,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    metadata: Option<foundry_auth::ClientMetadata>,
 }
 
 #[derive(Serialize)]
@@ -662,10 +682,12 @@ async fn pkce_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    match s
-        .broker
-        .start_pkce(&req.code_challenge, &req.device_label, &req.scopes)
-    {
+    match s.broker.start_pkce_with_metadata(
+        &req.code_challenge,
+        &req.device_label,
+        &req.scopes,
+        req.metadata.as_ref(),
+    ) {
         Ok(code) => Json(PkceStartResp { code }).into_response(),
         Err(e) => map_auth_error(e).into_response(),
     }

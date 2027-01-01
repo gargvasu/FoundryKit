@@ -28,8 +28,15 @@ describe('authApi outgoing HTTP URLs', () => {
     await authApi.createApiKey('CI', ['read'])
     await authApi.rotateApiKey('ak_1')
     await authApi.revokeApiKey('ak_1')
+    await authApi.whoami()
     await authApi.cliList()
+    await authApi.getCli('cli_1')
+    await authApi.renameCli('cli_1', {
+      installation_nickname: 'Mac Mini',
+      credential_nickname: 'Personal CLI',
+    })
     await authApi.revokeCli('cli_1')
+    await authApi.revokeInstallation('inst_1')
     await authApi.lookupDevice('ABCD-1234')
     await authApi.approveDevice('ABCD-1234')
     await authApi.denyDevice('ABCD-1234')
@@ -49,8 +56,12 @@ describe('authApi outgoing HTTP URLs', () => {
       '/api/v1/auth/api-keys',
       '/api/v1/auth/api-keys/ak_1/rotate',
       '/api/v1/auth/api-keys/ak_1',
+      '/api/v1/auth/whoami',
       '/api/v1/auth/cli',
       '/api/v1/auth/cli/cli_1',
+      '/api/v1/auth/cli/cli_1',
+      '/api/v1/auth/cli/cli_1',
+      '/api/v1/auth/installations/inst_1',
       '/api/v1/auth/device/lookup?user_code=ABCD-1234',
       '/api/v1/auth/device/approve',
       '/api/v1/auth/device/deny',

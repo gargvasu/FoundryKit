@@ -77,6 +77,9 @@ pub enum ClientType {
     InteractiveCli,
     Automation,
     LocalMcp,
+    NativeIos,
+    NativeMacos,
+    WebPwa,
     Other,
 }
 
@@ -87,6 +90,9 @@ impl ClientType {
             Self::InteractiveCli => "interactive_cli",
             Self::Automation => "automation",
             Self::LocalMcp => "local_mcp",
+            Self::NativeIos => "native_ios",
+            Self::NativeMacos => "native_macos",
+            Self::WebPwa => "web_pwa",
             Self::Other => "other",
         }
     }
@@ -97,6 +103,9 @@ impl ClientType {
             "interactive_cli" => Self::InteractiveCli,
             "automation" => Self::Automation,
             "local_mcp" => Self::LocalMcp,
+            "native_ios" => Self::NativeIos,
+            "native_macos" => Self::NativeMacos,
+            "web_pwa" => Self::WebPwa,
             _ => Self::Other,
         }
     }
@@ -198,6 +207,7 @@ pub struct DeviceAuthStarted {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DevicePollResult {
     AuthorizationPending,
+    SlowDown,
     AccessDenied,
     ExpiredToken,
     Approved {
@@ -213,6 +223,8 @@ pub struct PendingDeviceInfo {
     pub device_label: String,
     pub scopes: Vec<String>,
     pub expires_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ClientMetadata>,
 }
 
 fn generate_prefixed_token(prefix: &str, id_hex: &str) -> Result<String, AuthError> {
@@ -701,6 +713,7 @@ struct PkceEntry {
     challenge: String,
     device_label: String,
     scopes: Vec<String>,
+    metadata: Option<ClientMetadata>,
     issued: Option<(String, String, Vec<String>)>,
 }
 
@@ -709,6 +722,7 @@ struct PkceEntry {
 #[derive(Default)]
 pub struct EphemeralAuthBroker {
     device_pickups: Mutex<HashMap<[u8; 32], DevicePickup>>,
+    device_last_polled: Mutex<HashMap<[u8; 32], u64>>,
     pkce_requests: Mutex<HashMap<String, PkceEntry>>,
 }
 
@@ -716,6 +730,13 @@ impl std::fmt::Debug for EphemeralAuthBroker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EphemeralAuthBroker(..)")
     }
+}
+
+fn prepare_server_metadata(meta: Option<&ClientMetadata>, auth_method: &str) -> ClientMetadata {
+    let mut m = meta.map(ClientMetadata::sanitized).unwrap_or_default();
+    // auth_method is strictly server-determined, never client-controlled.
+    m.auth_method = Some(auth_method.to_owned());
+    m
 }
 
 impl EphemeralAuthBroker {
@@ -735,6 +756,22 @@ impl EphemeralAuthBroker {
         scopes: &[String],
         now_ms: u64,
     ) -> Result<DeviceAuthStarted, AuthError> {
+        self.start_device_auth_with_metadata(conn, device_label, scopes, None, now_ms)
+    }
+
+    /// Starts an RFC 8628 device authorization request with optional untrusted client metadata
+    /// locked before owner approval and persisted atomically upon credential issuance.
+    ///
+    /// # Errors
+    /// [`AuthError::Store`] or [`AuthError::Internal`].
+    pub fn start_device_auth_with_metadata(
+        &self,
+        conn: &Connection,
+        device_label: &str,
+        scopes: &[String],
+        metadata: Option<&ClientMetadata>,
+        now_ms: u64,
+    ) -> Result<DeviceAuthStarted, AuthError> {
         let device_code = random::token::<32>()?;
         let raw_user = setup::generate_setup_code()?;
         let user_code = format!("{}-{}", &raw_user[..4], &raw_user[6..10]);
@@ -743,6 +780,13 @@ impl EphemeralAuthBroker {
         let clean_label = sanitize_label(device_label, "CLI device");
         let clean_scopes = normalize_scopes(scopes);
         let scopes_json = serde_json::to_string(&clean_scopes).map_err(|_| AuthError::Internal)?;
+        let metadata_json = metadata
+            .map(|m| {
+                let mut clean = m.sanitized();
+                clean.auth_method = None;
+                serde_json::to_string(&clean).map_err(|_| AuthError::Internal)
+            })
+            .transpose()?;
         let expires = now_ms.saturating_add(DEVICE_CODE_TTL_MS);
 
         conn.execute(
@@ -752,13 +796,14 @@ impl EphemeralAuthBroker {
         .map_err(|e| AuthError::Store(format!("device auth prune: {e}")))?;
         conn.execute(
             "INSERT INTO device_auth_requests
-             (device_code_hash, user_code_hash, device_label, scopes_json, status, created_at_ms, expires_at_ms, interval_secs)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7)",
+             (device_code_hash, user_code_hash, device_label, scopes_json, metadata_json, status, created_at_ms, expires_at_ms, interval_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8)",
             params![
                 d_hash.as_slice(),
                 u_hash.as_slice(),
                 clean_label,
                 scopes_json,
+                metadata_json,
                 i64_ms(now_ms),
                 i64_ms(expires),
                 i64_ms(DEVICE_POLL_INTERVAL_SECS),
@@ -785,22 +830,26 @@ impl EphemeralAuthBroker {
         now_ms: u64,
     ) -> Result<Option<PendingDeviceInfo>, AuthError> {
         let u_hash = setup::hash_code(user_code);
-        let row: Option<(String, String, i64)> = conn
+        let row: Option<(String, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT device_label, scopes_json, expires_at_ms FROM device_auth_requests
+                "SELECT device_label, scopes_json, expires_at_ms, metadata_json FROM device_auth_requests
                  WHERE user_code_hash = ?1 AND status = 'pending' AND expires_at_ms > ?2",
                 params![u_hash.as_slice(), i64_ms(now_ms)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|e| AuthError::Store(format!("device lookup: {e}")))?;
-        Ok(
-            row.map(|(device_label, scopes_json, exp)| PendingDeviceInfo {
+        Ok(row.map(
+            |(device_label, scopes_json, exp, metadata_json)| PendingDeviceInfo {
                 device_label,
                 scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
                 expires_at_ms: u64_ms(exp),
-            }),
-        )
+                metadata: metadata_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ClientMetadata>(s).ok())
+                    .map(|m| m.sanitized()),
+            },
+        ))
     }
 
     /// Owner approves a pending device authorization code, minting a scoped CLI token.
@@ -819,10 +868,11 @@ impl EphemeralAuthBroker {
             device_hash: Vec<u8>,
             device_label: String,
             scopes_json: String,
+            metadata_json: Option<String>,
         }
         let row: Option<ReqRow> = conn
             .query_row(
-                "SELECT device_code_hash, device_label, scopes_json FROM device_auth_requests
+                "SELECT device_code_hash, device_label, scopes_json, metadata_json FROM device_auth_requests
                  WHERE user_code_hash = ?1 AND status = 'pending' AND expires_at_ms > ?2",
                 params![u_hash.as_slice(), i64_ms(now_ms)],
                 |r| {
@@ -830,6 +880,7 @@ impl EphemeralAuthBroker {
                         device_hash: r.get(0)?,
                         device_label: r.get(1)?,
                         scopes_json: r.get(2)?,
+                        metadata_json: r.get(3)?,
                     })
                 },
             )
@@ -838,6 +889,12 @@ impl EphemeralAuthBroker {
         let Some(req) = row else {
             return Err(AuthError::NotFound);
         };
+        let parsed_meta = req
+            .metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ClientMetadata>(s).ok());
+        let meta = prepare_server_metadata(parsed_meta.as_ref(), "device_flow");
+
         let id_hex = random::token::<8>()?;
         let cli_id = format!("cli_{id_hex}");
         let token = generate_prefixed_token("fc", &id_hex)?;
@@ -845,8 +902,11 @@ impl EphemeralAuthBroker {
         let scopes: Vec<String> = serde_json::from_str(&req.scopes_json).unwrap_or_default();
 
         conn.execute(
-            "INSERT INTO cli_installations (id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO cli_installations (
+                id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms,
+                installation_id, installation_nickname, credential_nickname, client_app,
+                client_version, framework_version, platform, arch, client_type, auth_method
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 cli_id,
                 req.device_label,
@@ -854,6 +914,16 @@ impl EphemeralAuthBroker {
                 req.scopes_json,
                 i64_ms(now_ms),
                 expires_at_ms.map(i64_ms),
+                meta.installation_id,
+                meta.installation_nickname,
+                meta.credential_nickname,
+                meta.client_app,
+                meta.client_version,
+                meta.framework_version,
+                meta.platform,
+                meta.arch,
+                meta.client_type.map(ClientType::as_str),
+                meta.auth_method,
             ],
         )
         .map_err(|e| AuthError::Store(format!("cli insert: {e}")))?;
@@ -954,9 +1024,32 @@ impl EphemeralAuthBroker {
             return Ok(DevicePollResult::ExpiredToken);
         }
         match status.as_str() {
-            "pending" => Ok(DevicePollResult::AuthorizationPending),
-            "denied" | "revoked" => Ok(DevicePollResult::AccessDenied),
+            "pending" => {
+                let mut polled = self
+                    .device_last_polled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                polled.retain(|_, last| now_ms.saturating_sub(*last) < DEVICE_CODE_TTL_MS);
+                if let Some(last) = polled.get(&d_hash)
+                    && now_ms.saturating_sub(*last) < DEVICE_POLL_INTERVAL_SECS * 1000
+                {
+                    return Ok(DevicePollResult::SlowDown);
+                }
+                polled.insert(d_hash, now_ms);
+                Ok(DevicePollResult::AuthorizationPending)
+            }
+            "denied" | "revoked" => {
+                self.device_last_polled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&d_hash);
+                Ok(DevicePollResult::AccessDenied)
+            }
             "approved" => {
+                self.device_last_polled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&d_hash);
                 let pickup = self
                     .device_pickups
                     .lock()
@@ -996,6 +1089,21 @@ impl EphemeralAuthBroker {
         device_label: &str,
         scopes: &[String],
     ) -> Result<String, AuthError> {
+        self.start_pkce_with_metadata(code_challenge, device_label, scopes, None)
+    }
+
+    /// Starts a PKCE (S256) browser authorization transaction with optional untrusted client
+    /// metadata locked before owner approval and persisted atomically on issuance.
+    ///
+    /// # Errors
+    /// [`AuthError::Internal`], [`AuthError::Locked`], or [`AuthError::Config`].
+    pub fn start_pkce_with_metadata(
+        &self,
+        code_challenge: &str,
+        device_label: &str,
+        scopes: &[String],
+        metadata: Option<&ClientMetadata>,
+    ) -> Result<String, AuthError> {
         if code_challenge.len() < 43 || code_challenge.len() > 128 {
             return Err(AuthError::Config("invalid PKCE code_challenge".into()));
         }
@@ -1009,6 +1117,11 @@ impl EphemeralAuthBroker {
         if map.len() >= MAX_PENDING_PKCE {
             return Err(AuthError::Locked);
         }
+        let locked_meta = metadata.map(|m| {
+            let mut clean = m.sanitized();
+            clean.auth_method = None;
+            clean
+        });
         map.insert(
             code.clone(),
             PkceEntry {
@@ -1016,6 +1129,7 @@ impl EphemeralAuthBroker {
                 challenge: code_challenge.to_owned(),
                 device_label: sanitize_label(device_label, "CLI device"),
                 scopes: normalize_scopes(scopes),
+                metadata: locked_meta,
                 issued: None,
             },
         );
@@ -1040,12 +1154,14 @@ impl EphemeralAuthBroker {
         let Some(PkceEntry {
             device_label,
             scopes,
+            metadata,
             issued,
             ..
         }) = map.get_mut(code)
         else {
             return Err(AuthError::NotFound);
         };
+        let meta = prepare_server_metadata(metadata.as_ref(), "pkce");
         let id_hex = random::token::<8>()?;
         let cli_id = format!("cli_{id_hex}");
         let token = generate_prefixed_token("fc", &id_hex)?;
@@ -1053,8 +1169,11 @@ impl EphemeralAuthBroker {
         let scopes_json = serde_json::to_string(scopes).map_err(|_| AuthError::Internal)?;
 
         conn.execute(
-            "INSERT INTO cli_installations (id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO cli_installations (
+                id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms,
+                installation_id, installation_nickname, credential_nickname, client_app,
+                client_version, framework_version, platform, arch, client_type, auth_method
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 cli_id,
                 device_label.as_str(),
@@ -1062,6 +1181,16 @@ impl EphemeralAuthBroker {
                 scopes_json,
                 i64_ms(now_ms),
                 expires_at_ms.map(i64_ms),
+                meta.installation_id,
+                meta.installation_nickname,
+                meta.credential_nickname,
+                meta.client_app,
+                meta.client_version,
+                meta.framework_version,
+                meta.platform,
+                meta.arch,
+                meta.client_type.map(ClientType::as_str),
+                meta.auth_method,
             ],
         )
         .map_err(|e| AuthError::Store(format!("pkce cli insert: {e}")))?;

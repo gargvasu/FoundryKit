@@ -1,5 +1,6 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
+import { authApi } from '@/lib/authApi'
 import { SecuritySettings } from './SecuritySettings.tsx'
 
 vi.mock('@/lib/authApi', () => ({
@@ -24,6 +25,12 @@ vi.mock('@/lib/authApi', () => ({
     ]),
     apiKeys: vi.fn().mockResolvedValue([]),
     cliList: vi.fn().mockResolvedValue([]),
+    renameCli: vi.fn().mockResolvedValue({}),
+    revokeCli: vi.fn().mockResolvedValue(undefined),
+    revokeInstallation: vi.fn().mockResolvedValue({
+      installation_id: 'inst_1',
+      revoked_count: 2,
+    }),
     audit: vi.fn().mockResolvedValue([]),
     appleStatus: vi.fn().mockResolvedValue({
       configured: false,
@@ -46,5 +53,72 @@ describe('SecuritySettings', () => {
     expect(screen.getByText(/Connected CLI Installations/)).toBeInTheDocument()
     expect(screen.getByText(/API Keys/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Revoke' })).toBeDisabled()
+  })
+
+  it('displays v2 metadata, legacy fallback, rename, and installation-wide revoke confirmation', async () => {
+    vi.mocked(authApi.cliList).mockResolvedValue([
+      {
+        id: 'cli_meta',
+        device_label: 'Mac Mini',
+        scopes: ['tasks:read', 'tasks:write'],
+        created_at_ms: 1000,
+        last_used_at_ms: 2000,
+        installation_id: 'inst_1',
+        installation_nickname: 'Mac Mini M4',
+        credential_nickname: 'Personal CLI',
+        client_app: 'dayplan',
+        client_version: '0.3.0',
+        platform: 'macos',
+        arch: 'aarch64',
+        client_type: 'interactive_cli',
+        auth_method: 'pkce',
+      },
+      {
+        id: 'cli_legacy',
+        device_label: 'Legacy Laptop',
+        scopes: ['tasks:read'],
+        created_at_ms: 1000,
+        last_used_at_ms: null,
+      },
+    ])
+
+    render(<SecuritySettings appName="DayPlan" onSignedOut={() => {}} />)
+    expect(
+      await screen.findByText('Mac Mini M4 / Personal CLI'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'dayplan · v0.3.0 · macos/aarch64 · interactive_cli · pkce',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Legacy Laptop')).toBeInTheDocument()
+
+    // Rename credential + installation
+    const renameBtn = screen.getAllByRole('button', { name: 'Rename' })[0]
+    expect(renameBtn).toBeDefined()
+    if (renameBtn) fireEvent.click(renameBtn)
+    fireEvent.change(screen.getByLabelText('Installation nickname'), {
+      target: { value: 'Studio M4' },
+    })
+    fireEvent.change(screen.getByLabelText('Credential nickname'), {
+      target: { value: 'Main CLI' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(authApi.renameCli).toHaveBeenCalledWith('cli_meta', {
+        installation_nickname: 'Studio M4',
+        credential_nickname: 'Main CLI',
+      })
+    })
+
+    // Installation-wide revoke requires explicit confirmation
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke installation' }))
+    expect(
+      screen.getByText('Revoke all active credentials for this installation?'),
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke all' }))
+    await waitFor(() => {
+      expect(authApi.revokeInstallation).toHaveBeenCalledWith('inst_1')
+    })
   })
 })

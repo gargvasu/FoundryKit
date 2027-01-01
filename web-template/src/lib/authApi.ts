@@ -55,6 +55,28 @@ export interface IssuedApiKey {
   expires_at_ms?: number | null
 }
 
+export type ClientType =
+  | 'interactive_cli'
+  | 'automation'
+  | 'local_mcp'
+  | 'native_ios'
+  | 'native_macos'
+  | 'web_pwa'
+  | 'other'
+
+export interface ClientMetadata {
+  installation_id?: string | null
+  installation_nickname?: string | null
+  credential_nickname?: string | null
+  client_app?: string | null
+  client_version?: string | null
+  framework_version?: string | null
+  platform?: string | null
+  arch?: string | null
+  client_type?: ClientType | null
+  auth_method?: string | null
+}
+
 export interface CliSummary {
   id: string
   device_label: string
@@ -63,12 +85,31 @@ export interface CliSummary {
   last_used_at_ms?: number | null
   expires_at_ms?: number | null
   revoked_at_ms?: number | null
+  installation_id?: string | null
+  installation_nickname?: string | null
+  credential_nickname?: string | null
+  client_app?: string | null
+  client_version?: string | null
+  framework_version?: string | null
+  platform?: string | null
+  arch?: string | null
+  client_type?: ClientType | null
+  auth_method?: string | null
+}
+
+export interface WhoamiResponse {
+  actor_kind: string
+  credential_id?: string | null
+  label?: string | null
+  owner: boolean
+  scopes: string[]
 }
 
 export interface PendingDeviceInfo {
   device_label: string
   scopes: string[]
   expires_at_ms: number
+  metadata?: ClientMetadata | null
 }
 
 export interface AuditEvent {
@@ -115,10 +156,36 @@ export const authApi = {
     ),
   revokeApiKey: (id: string) =>
     request<undefined>('DELETE', `/v1/auth/api-keys/${encodeURIComponent(id)}`),
+  whoami: (signal?: AbortSignal) =>
+    request<WhoamiResponse>('GET', '/v1/auth/whoami', undefined, signal),
   cliList: (signal?: AbortSignal) =>
     request<CliSummary[]>('GET', '/v1/auth/cli', undefined, signal),
+  getCli: (id: string, signal?: AbortSignal) =>
+    request<CliSummary>(
+      'GET',
+      `/v1/auth/cli/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    ),
+  renameCli: (
+    id: string,
+    payload: {
+      installation_nickname?: string
+      credential_nickname?: string
+    },
+  ) =>
+    request<CliSummary>(
+      'PATCH',
+      `/v1/auth/cli/${encodeURIComponent(id)}`,
+      payload,
+    ),
   revokeCli: (id: string) =>
     request<undefined>('DELETE', `/v1/auth/cli/${encodeURIComponent(id)}`),
+  revokeInstallation: (installationId: string) =>
+    request<{ installation_id: string; revoked_count: number }>(
+      'DELETE',
+      `/v1/auth/installations/${encodeURIComponent(installationId)}`,
+    ),
   lookupDevice: (userCode: string) =>
     request<PendingDeviceInfo>(
       'GET',

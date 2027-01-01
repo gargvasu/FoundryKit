@@ -146,6 +146,13 @@ ALTER TABLE cli_installations ADD COLUMN auth_method TEXT;
 CREATE INDEX IF NOT EXISTS idx_cli_installation_id ON cli_installations(installation_id);
 "#,
     },
+    Migration {
+        version: 3,
+        name: "device_auth_metadata",
+        sql: r#"
+ALTER TABLE device_auth_requests ADD COLUMN metadata_json TEXT;
+"#,
+    },
 ];
 
 /// Durability mode for WAL SQLite connections.

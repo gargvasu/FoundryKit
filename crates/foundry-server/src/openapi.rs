@@ -69,9 +69,158 @@ pub struct ErrorDetail {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct ClientMetadataDoc {
+    pub installation_id: Option<String>,
+    pub installation_nickname: Option<String>,
+    pub credential_nickname: Option<String>,
+    pub client_app: Option<String>,
+    pub client_version: Option<String>,
+    pub framework_version: Option<String>,
+    pub platform: Option<String>,
+    pub arch: Option<String>,
+    /// One of `interactive_cli`, `automation`, `local_mcp`, `native_ios`, `native_macos`, `web_pwa`, `other`.
+    pub client_type: Option<String>,
+    /// Server-determined authentication method (`device_flow`, `pkce`). Ignored if supplied by client.
+    pub auth_method: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CliSummaryDoc {
+    pub id: String,
+    pub device_label: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+    pub installation_id: Option<String>,
+    pub installation_nickname: Option<String>,
+    pub credential_nickname: Option<String>,
+    pub client_app: Option<String>,
+    pub client_version: Option<String>,
+    pub framework_version: Option<String>,
+    pub platform: Option<String>,
+    pub arch: Option<String>,
+    pub client_type: Option<String>,
+    pub auth_method: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct RenameCliDoc {
     pub installation_nickname: Option<String>,
     pub credential_nickname: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RevokeInstallationDoc {
+    pub installation_id: String,
+    pub revoked_count: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PasskeySummaryDoc {
+    pub id: String,
+    pub label: String,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SessionSummaryDoc {
+    pub id_prefix: String,
+    pub device_label: String,
+    pub user_agent_hint: Option<String>,
+    pub created_at_ms: u64,
+    pub last_seen_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub current: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AppleStatusDoc {
+    pub configured: bool,
+    pub enabled: bool,
+    pub linked: bool,
+    pub login_available: bool,
+    pub passkey_count: usize,
+    pub email_hint: Option<String>,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub last_error_class: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApiKeySummaryDoc {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct IssuedApiKeyDoc {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+    pub token: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PendingDeviceInfoDoc {
+    pub device_label: String,
+    pub scopes: Vec<String>,
+    pub expires_at_ms: u64,
+    pub metadata: Option<ClientMetadataDoc>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DeviceAuthStartedDoc {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DevicePollResultDoc {
+    /// One of `authorization_pending`, `slow_down`, `access_denied`, `expired_token`, `approved`.
+    pub status: String,
+    pub cli_id: Option<String>,
+    pub token: Option<String>,
+    pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApprovedCliDoc {
+    pub cli_id: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PkceStartResponseDoc {
+    pub code: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PkceTokenResponseDoc {
+    pub cli_id: String,
+    pub token: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AuditEventDoc {
+    pub id: i64,
+    pub ts_ms: u64,
+    pub actor_kind: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub target: Option<String>,
+    pub outcome: String,
+    pub request_id: Option<String>,
 }
 
 #[utoipa::path(get, path = "/api/compatibility", tag = "compatibility", operation_id = "get_compatibility", responses((status = 200, description = "Version-independent compatibility metadata", body = crate::compatibility::CompatibilityResponse)))]
@@ -83,13 +232,13 @@ fn _doc_compatibility_v1() {}
 #[utoipa::path(get, path = "/api/v1/auth/whoami", tag = "auth", operation_id = "auth_whoami", security(("session_cookie" = []), ("bearer_auth" = [])), responses((status = 200, description = "Current authenticated owner or machine credential identity", body = crate::auth_routes::WhoamiResponse), (status = 400, description = "Mixed Cookie and Bearer auth rejected", body = ErrorEnvelope), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_whoami() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "get_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), responses((status = 200, description = "CLI credential metadata"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "get_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), responses((status = 200, description = "CLI credential metadata", body = CliSummaryDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_get_cli() {}
 
-#[utoipa::path(patch, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "rename_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), request_body = RenameCliDoc, responses((status = 200, description = "Updated CLI credential metadata"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(patch, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "rename_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), request_body = RenameCliDoc, responses((status = 200, description = "Updated CLI credential metadata", body = CliSummaryDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_rename_cli() {}
 
-#[utoipa::path(delete, path = "/api/v1/auth/installations/{installation_id}", tag = "cli", operation_id = "revoke_installation_credentials", security(("session_cookie" = [])), params(("installation_id" = String, Path, description = "Random client installation ID")), responses((status = 200, description = "All active credentials for the installation revoked")))]
+#[utoipa::path(delete, path = "/api/v1/auth/installations/{installation_id}", tag = "cli", operation_id = "revoke_installation_credentials", security(("session_cookie" = [])), params(("installation_id" = String, Path, description = "Random client installation ID")), responses((status = 200, description = "All active credentials for the installation revoked", body = RevokeInstallationDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_revoke_installation() {}
 
 #[derive(Serialize, ToSchema)]
@@ -120,13 +269,14 @@ pub struct RenamePasskeyRequest {
 pub struct CreateApiKeyRequest {
     pub label: String,
     pub scopes: Vec<String>,
-    pub expires_in_secs: Option<u64>,
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct DeviceStartRequest {
     pub device_label: String,
     pub scopes: Vec<String>,
+    pub metadata: Option<ClientMetadataDoc>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -137,6 +287,7 @@ pub struct DevicePollRequest {
 #[derive(Serialize, ToSchema)]
 pub struct DeviceUserCodeRequest {
     pub user_code: String,
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -144,11 +295,13 @@ pub struct PkceStartRequest {
     pub code_challenge: String,
     pub device_label: String,
     pub scopes: Vec<String>,
+    pub metadata: Option<ClientMetadataDoc>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct PkceApproveRequest {
     pub code: String,
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -183,82 +336,82 @@ fn _doc_login_finish() {}
 #[utoipa::path(post, path = "/api/v1/auth/reauth/start", tag = "passkeys", operation_id = "reauth_start", security(("session_cookie" = [])), responses((status = 200, description = "Step-up reauthentication challenge", body = AuthChallengeDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_reauth_start() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/reauth/finish", tag = "passkeys", operation_id = "reauth_finish", security(("session_cookie" = [])), request_body = AuthFinishRequest, responses((status = 200, description = "Step-up verified"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/reauth/finish", tag = "passkeys", operation_id = "reauth_finish", security(("session_cookie" = [])), request_body = AuthFinishRequest, responses((status = 204, description = "Step-up verified"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_reauth_finish() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/passkeys", tag = "passkeys", operation_id = "list_passkeys", security(("session_cookie" = [])), responses((status = 200, description = "Active passkeys"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/passkeys", tag = "passkeys", operation_id = "list_passkeys", security(("session_cookie" = [])), responses((status = 200, description = "Active passkeys", body = Vec<PasskeySummaryDoc>), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_list_passkeys() {}
 
-#[utoipa::path(patch, path = "/api/v1/auth/passkeys/{id}", tag = "passkeys", operation_id = "rename_passkey", security(("session_cookie" = [])), params(("id" = String, Path, description = "Passkey ID")), request_body = RenamePasskeyRequest, responses((status = 200, description = "Passkey renamed"), (status = 401, description = "Unauthorized", body = ErrorEnvelope), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(patch, path = "/api/v1/auth/passkeys/{id}", tag = "passkeys", operation_id = "rename_passkey", security(("session_cookie" = [])), params(("id" = String, Path, description = "Passkey ID")), request_body = RenamePasskeyRequest, responses((status = 204, description = "Passkey renamed"), (status = 401, description = "Unauthorized", body = ErrorEnvelope), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_rename_passkey() {}
 
-#[utoipa::path(delete, path = "/api/v1/auth/passkeys/{id}", tag = "passkeys", operation_id = "revoke_passkey", security(("session_cookie" = [])), params(("id" = String, Path, description = "Passkey ID")), responses((status = 200, description = "Passkey revoked"), (status = 403, description = "Reauth required or last method guard", body = ErrorEnvelope)))]
+#[utoipa::path(delete, path = "/api/v1/auth/passkeys/{id}", tag = "passkeys", operation_id = "revoke_passkey", security(("session_cookie" = [])), params(("id" = String, Path, description = "Passkey ID")), responses((status = 204, description = "Passkey revoked"), (status = 403, description = "Reauth required or last method guard", body = ErrorEnvelope)))]
 fn _doc_revoke_passkey() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/apple/status", tag = "apple", operation_id = "apple_status", security(("session_cookie" = [])), responses((status = 200, description = "Sign in with Apple status"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/apple/status", tag = "apple", operation_id = "apple_status", security(("session_cookie" = [])), responses((status = 200, description = "Sign in with Apple status", body = AppleStatusDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_apple_status() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/apple/login", tag = "apple", operation_id = "apple_login", responses((status = 302, description = "Redirect to Apple OIDC"), (status = 503, description = "Apple Sign In unavailable", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/apple/login", tag = "apple", operation_id = "apple_login", responses((status = 302, description = "Redirect to Apple OIDC")))]
 fn _doc_apple_login() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/apple/link", tag = "apple", operation_id = "apple_link", security(("session_cookie" = [])), responses((status = 302, description = "Redirect to Apple OIDC for linking"), (status = 403, description = "Passkey reauth required", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/apple/link", tag = "apple", operation_id = "apple_link", security(("session_cookie" = [])), responses((status = 302, description = "Redirect to Apple OIDC for linking"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_apple_link() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/apple/unlink", tag = "apple", operation_id = "apple_unlink", security(("session_cookie" = [])), responses((status = 200, description = "Apple identity unlinked"), (status = 403, description = "Reauth required or last method guard", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/apple/unlink", tag = "apple", operation_id = "apple_unlink", security(("session_cookie" = [])), responses((status = 204, description = "Apple identity unlinked"), (status = 403, description = "Reauth required or last method guard", body = ErrorEnvelope)))]
 fn _doc_apple_unlink() {}
 
 #[utoipa::path(post, path = "/api/v1/auth/apple/callback", tag = "apple", operation_id = "apple_callback", responses((status = 303, description = "Redirect back to app after Apple form_post verification")))]
 fn _doc_apple_callback() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/sessions", tag = "sessions", operation_id = "list_sessions", security(("session_cookie" = [])), responses((status = 200, description = "Active browser sessions"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/sessions", tag = "sessions", operation_id = "list_sessions", security(("session_cookie" = [])), responses((status = 200, description = "Active browser sessions", body = Vec<SessionSummaryDoc>), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_list_sessions() {}
 
-#[utoipa::path(delete, path = "/api/v1/auth/sessions/{prefix}", tag = "sessions", operation_id = "revoke_session", security(("session_cookie" = [])), params(("prefix" = String, Path, description = "Session ID prefix")), responses((status = 200, description = "Session revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(delete, path = "/api/v1/auth/sessions/{prefix}", tag = "sessions", operation_id = "revoke_session", security(("session_cookie" = [])), params(("prefix" = String, Path, description = "Session ID prefix")), responses((status = 204, description = "Session revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_revoke_session() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/api-keys", tag = "api-keys", operation_id = "list_api_keys", security(("session_cookie" = [])), responses((status = 200, description = "API keys (hashes omitted)"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/api-keys", tag = "api-keys", operation_id = "list_api_keys", security(("session_cookie" = [])), responses((status = 200, description = "API keys (hashes omitted)", body = Vec<ApiKeySummaryDoc>), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_list_api_keys() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/api-keys", tag = "api-keys", operation_id = "create_api_key", security(("session_cookie" = [])), request_body = CreateApiKeyRequest, responses((status = 201, description = "Issued API key (shown once)"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/api-keys", tag = "api-keys", operation_id = "create_api_key", security(("session_cookie" = [])), request_body = CreateApiKeyRequest, responses((status = 201, description = "Issued API key (shown once)", body = IssuedApiKeyDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_create_api_key() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/api-keys/{id}/rotate", tag = "api-keys", operation_id = "rotate_api_key", security(("session_cookie" = [])), params(("id" = String, Path, description = "API key ID")), responses((status = 200, description = "Rotated API key (shown once)"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/api-keys/{id}/rotate", tag = "api-keys", operation_id = "rotate_api_key", security(("session_cookie" = [])), params(("id" = String, Path, description = "API key ID")), responses((status = 200, description = "Rotated API key (shown once)", body = IssuedApiKeyDoc), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_rotate_api_key() {}
 
-#[utoipa::path(delete, path = "/api/v1/auth/api-keys/{id}", tag = "api-keys", operation_id = "revoke_api_key", security(("session_cookie" = [])), params(("id" = String, Path, description = "API key ID")), responses((status = 200, description = "API key revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(delete, path = "/api/v1/auth/api-keys/{id}", tag = "api-keys", operation_id = "revoke_api_key", security(("session_cookie" = [])), params(("id" = String, Path, description = "API key ID")), responses((status = 204, description = "API key revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_revoke_api_key() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/cli", tag = "cli", operation_id = "list_cli_installations", security(("session_cookie" = [])), responses((status = 200, description = "Active CLI installations"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/cli", tag = "cli", operation_id = "list_cli_installations", security(("session_cookie" = [])), responses((status = 200, description = "Active CLI installations and credentials", body = Vec<CliSummaryDoc>), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_list_cli() {}
 
-#[utoipa::path(delete, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "revoke_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI installation ID")), responses((status = 200, description = "CLI installation revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(delete, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "revoke_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), responses((status = 204, description = "CLI credential revoked"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_revoke_cli() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/device/start", tag = "cli", operation_id = "device_start", request_body = DeviceStartRequest, responses((status = 200, description = "RFC 8628 device authorization started")))]
+#[utoipa::path(post, path = "/api/v1/auth/device/start", tag = "cli", operation_id = "device_start", request_body = DeviceStartRequest, responses((status = 200, description = "RFC 8628 device authorization started", body = DeviceAuthStartedDoc), (status = 429, description = "Rate limited", body = ErrorEnvelope)))]
 fn _doc_device_start() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/device/poll", tag = "cli", operation_id = "device_poll", request_body = DevicePollRequest, responses((status = 200, description = "Device authorization poll status")))]
+#[utoipa::path(post, path = "/api/v1/auth/device/poll", tag = "cli", operation_id = "device_poll", request_body = DevicePollRequest, responses((status = 200, description = "Device authorization terminal outcome", body = DevicePollResultDoc), (status = 202, description = "Authorization still pending", body = DevicePollResultDoc), (status = 429, description = "Polling too fast (slow_down) or rate limited", body = DevicePollResultDoc)))]
 fn _doc_device_poll() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/device/lookup", tag = "cli", operation_id = "device_lookup", security(("session_cookie" = [])), params(("user_code" = String, Query, description = "Pending device user code")), responses((status = 200, description = "Pending device request"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/device/lookup", tag = "cli", operation_id = "device_lookup", security(("session_cookie" = [])), params(("user_code" = String, Query, description = "Pending device user code")), responses((status = 200, description = "Pending device request", body = PendingDeviceInfoDoc), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_device_lookup() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/device/approve", tag = "cli", operation_id = "device_approve", security(("session_cookie" = [])), request_body = DeviceUserCodeRequest, responses((status = 200, description = "Device approved"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/device/approve", tag = "cli", operation_id = "device_approve", security(("session_cookie" = [])), request_body = DeviceUserCodeRequest, responses((status = 200, description = "Device approved", body = ApprovedCliDoc), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_device_approve() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/device/deny", tag = "cli", operation_id = "device_deny", security(("session_cookie" = [])), request_body = DeviceUserCodeRequest, responses((status = 200, description = "Device denied"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/device/deny", tag = "cli", operation_id = "device_deny", security(("session_cookie" = [])), request_body = DeviceUserCodeRequest, responses((status = 204, description = "Device denied"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
 fn _doc_device_deny() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/pkce/start", tag = "cli", operation_id = "pkce_start", request_body = PkceStartRequest, responses((status = 200, description = "PKCE S256 login code issued")))]
+#[utoipa::path(post, path = "/api/v1/auth/pkce/start", tag = "cli", operation_id = "pkce_start", request_body = PkceStartRequest, responses((status = 200, description = "PKCE S256 login code issued", body = PkceStartResponseDoc), (status = 429, description = "Rate limited", body = ErrorEnvelope)))]
 fn _doc_pkce_start() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/pkce/approve", tag = "cli", operation_id = "pkce_approve", security(("session_cookie" = [])), request_body = PkceApproveRequest, responses((status = 200, description = "PKCE code approved"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/pkce/approve", tag = "cli", operation_id = "pkce_approve", security(("session_cookie" = [])), request_body = PkceApproveRequest, responses((status = 200, description = "PKCE code approved", body = ApprovedCliDoc), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_pkce_approve() {}
 
-#[utoipa::path(post, path = "/api/v1/auth/pkce/exchange", tag = "cli", operation_id = "pkce_exchange", request_body = PkceExchangeRequest, responses((status = 200, description = "PKCE token exchanged"), (status = 400, description = "Invalid verifier or code", body = ErrorEnvelope)))]
+#[utoipa::path(post, path = "/api/v1/auth/pkce/exchange", tag = "cli", operation_id = "pkce_exchange", request_body = PkceExchangeRequest, responses((status = 200, description = "PKCE token exchanged", body = PkceTokenResponseDoc), (status = 401, description = "Invalid verifier, expired, or unapproved code", body = ErrorEnvelope)))]
 fn _doc_pkce_exchange() {}
 
-#[utoipa::path(get, path = "/api/v1/auth/audit", tag = "audit", operation_id = "list_audit_events", security(("session_cookie" = [])), params(("limit" = Option<usize>, Query, description = "Maximum events to return")), responses((status = 200, description = "Recent audit log events"), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/api/v1/auth/audit", tag = "audit", operation_id = "list_audit_events", security(("session_cookie" = [])), params(("limit" = Option<usize>, Query, description = "Maximum events to return"), ("offset" = Option<usize>, Query, description = "Pagination offset")), responses((status = 200, description = "Recent audit log events", body = Vec<AuditEventDoc>), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
 fn _doc_list_audit() {}
 
 /// Base FoundryKit OpenAPI document covering all shared auth, passkey, Apple, session,
@@ -328,7 +481,22 @@ fn _doc_list_audit() {}
         PkceStartRequest,
         PkceApproveRequest,
         PkceExchangeRequest,
+        ClientMetadataDoc,
+        CliSummaryDoc,
         RenameCliDoc,
+        RevokeInstallationDoc,
+        PasskeySummaryDoc,
+        SessionSummaryDoc,
+        AppleStatusDoc,
+        ApiKeySummaryDoc,
+        IssuedApiKeyDoc,
+        PendingDeviceInfoDoc,
+        DeviceAuthStartedDoc,
+        DevicePollResultDoc,
+        ApprovedCliDoc,
+        PkceStartResponseDoc,
+        PkceTokenResponseDoc,
+        AuditEventDoc,
         crate::auth_routes::WhoamiResponse,
         crate::compatibility::CompatibilityResponse,
         crate::compatibility::CliCompatibility,

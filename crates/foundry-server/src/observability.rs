@@ -65,7 +65,20 @@ fn generate_request_id() -> String {
 
 /// Assigns a validated/generated `x-request-id`, logs request latency, and echoes the header.
 /// Does not log query strings or request bodies to prevent leaking sensitive parameters.
-pub async fn request_context(mut request: Request, next: Next) -> Response {
+pub async fn request_context(request: Request, next: Next) -> Response {
+    let timing_enabled = std::env::var("FOUNDRY_SERVER_TIMING").as_deref() == Ok("1");
+    request_context_with_timing(timing_enabled, request, next).await
+}
+
+/// Inner middleware supporting explicit `timing_enabled` (avoids process-global env races in tests).
+/// Emits `Server-Timing: app;dur=<ms>` measuring in-process handler/middleware wall time from
+/// request arrival until response headers are produced (excludes TLS handshake, proxy buffering,
+/// and network transit). Never exposed on `401` or `403` responses.
+pub async fn request_context_with_timing(
+    timing_enabled: bool,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let id = request
         .headers()
         .get(&REQUEST_ID_HEADER)
@@ -89,11 +102,7 @@ pub async fn request_context(mut request: Request, next: Next) -> Response {
     if let Ok(val) = HeaderValue::from_str(&id) {
         response.headers_mut().insert(&REQUEST_ID_HEADER, val);
     }
-    // Optional Server-Timing header when FOUNDRY_SERVER_TIMING=1; never exposed on 401/403.
-    if status != 401
-        && status != 403
-        && std::env::var("FOUNDRY_SERVER_TIMING").as_deref() == Ok("1")
-    {
+    if timing_enabled && status != 401 && status != 403 {
         let dur_ms = elapsed.as_secs_f64() * 1000.0;
         let timing = format!("app;dur={dur_ms:.2}");
         if let Ok(val) = HeaderValue::from_str(&timing) {
@@ -110,6 +119,7 @@ mod tests {
     use super::*;
     use axum::Router;
     use axum::body::Body;
+    use axum::http::StatusCode;
     use axum::middleware::from_fn;
     use axum::routing::get;
     use tower::ServiceExt;
@@ -152,5 +162,63 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(resp.headers()[&REQUEST_ID_HEADER], "bad id with spaces!");
+    }
+
+    #[tokio::test]
+    async fn server_timing_is_opt_in_formatted_and_hidden_on_auth_failures() {
+        let disabled = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .layer(from_fn(|req, next| {
+                request_context_with_timing(false, req, next)
+            }));
+        let r_off = disabled
+            .oneshot(Request::builder().uri("/ok").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(!r_off.headers().contains_key("server-timing"));
+
+        let enabled = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .route("/unauth", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/forbid", get(|| async { StatusCode::FORBIDDEN }))
+            .layer(from_fn(|req, next| {
+                request_context_with_timing(true, req, next)
+            }));
+
+        let r_ok = enabled
+            .clone()
+            .oneshot(Request::builder().uri("/ok").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let hdr = r_ok.headers()["server-timing"].to_str().unwrap();
+        let ms_str = hdr
+            .strip_prefix("app;dur=")
+            .expect("expected app;dur=<ms> format");
+        let ms: f64 = ms_str.parse().expect("duration must parse as f64");
+        assert!(ms >= 0.0);
+        assert!(!hdr.contains("sql") && !hdr.contains("token"));
+
+        let r_401 = enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/unauth")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!r_401.headers().contains_key("server-timing"));
+
+        let r_403 = enabled
+            .oneshot(
+                Request::builder()
+                    .uri("/forbid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!r_403.headers().contains_key("server-timing"));
     }
 }

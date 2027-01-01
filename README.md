@@ -20,7 +20,10 @@ Reusable, lightweight, secure foundation for building, authenticating, deploying
 - [docs/requirements.md](docs/requirements.md) — Functional, security, operational, and out-of-scope requirements.
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, runtime model, auth, persistence, backup, and frontend design.
 - [docs/dayplan-reuse-assessment.md](docs/dayplan-reuse-assessment.md) — Reuse audit of [DayPlan](https://github.com/gargvasu/DayPlan) (`94deebb`).
-- [docs/implementation-plan.md](docs/implementation-plan.md) — Approved M0–M10 roadmap, verification strategy, and ledger.
+- [docs/implementation-plan.md](docs/implementation-plan.md) — Approved M0–M11 roadmap, verification strategy, and ledger.
+- [docs/native-clients.md](docs/native-clients.md) — Native BYOB client integration guide (iOS/macOS, PKCE S256, `ASWebAuthenticationSession`, compatibility).
+- [docs/foundryclikit-ownership.md](docs/foundryclikit-ownership.md) — FoundryKit vs FoundryCliKit ownership boundaries.
+- [docs/dayplan-m11-integration-plan.md](docs/dayplan-m11-integration-plan.md) — Read-only plan for adopting M11 contracts in DayPlan.
 - [docs/adr/](docs/adr/README.md) — Architecture decision records.
 
 ## Status

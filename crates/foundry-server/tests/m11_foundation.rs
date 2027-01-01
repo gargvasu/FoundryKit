@@ -16,12 +16,13 @@ use axum::routing::get;
 use foundry_auth::{
     ABSOLUTE_TIMEOUT_MS, AUTH_MIGRATIONS, Auth, AuthError, ClientMetadata, ClientType,
     EphemeralAuthBroker, Origin, SharedDb, SyncMode, attach_cli_metadata, create_api_key,
-    get_cli_installation, list_cli_installations, now_unix_ms, regenerate_initial_setup_code,
-    rename_cli_installation, revoke_installation_credentials, verify_bearer_token,
+    get_cli_installation, list_cli_installations, now_unix_ms, pkce_s256_challenge,
+    regenerate_initial_setup_code, rename_cli_installation, revoke_installation_credentials,
+    verify_bearer_token,
 };
 use foundry_server::app::build_app_router_with_compat;
 use foundry_server::auth_routes::AuthShared;
-use foundry_server::compatibility::CompatibilityConfig;
+use foundry_server::compatibility::{CliCompatibility, CompatibilityConfig};
 use foundry_server::config::{AppOrigin, ServerConfig};
 use foundry_server::openapi::FoundryApiDoc;
 use foundry_server::ratelimit::{RateLimitRule, RateLimiter};
@@ -93,21 +94,84 @@ fn populated_v1_to_v2_migration_preserves_legacy_credentials_and_setup_regen() {
             rusqlite::params![hash, i64::try_from(now).unwrap()],
         )
         .unwrap();
-        // Pre-enrollment setup-code regeneration succeeds and invalidates prior codes.
+        let api_tok = format!("fk_{}", "a".repeat(32));
+        let ak_hash = Sha256::digest(api_tok.as_bytes()).to_vec();
+        raw.execute(
+            "INSERT INTO api_keys (id, label, token_hash, scopes_json, created_at_ms)
+             VALUES ('ak_legacy', 'Backup Job', ?1, '[\"tasks:read\"]', ?2)",
+            rusqlite::params![ak_hash, i64::try_from(now).unwrap()],
+        )
+        .unwrap();
+        let sess_tok = "sess_legacy_v1_token_0123456789abcdef";
+        let sess_hash = Sha256::digest(sess_tok.as_bytes()).to_vec();
+        raw.execute(
+            "INSERT INTO sessions (token_hash, device_label, created_at_ms, last_seen_at_ms, expires_at_ms)
+             VALUES (?1, 'Safari iOS', ?2, ?2, ?3)",
+            rusqlite::params![
+                sess_hash,
+                i64::try_from(now).unwrap(),
+                i64::try_from(now + 86_400_000).unwrap()
+            ],
+        )
+        .unwrap();
+        // Pre-enrollment setup-code regeneration succeeds BEFORE any credential/Apple link exists.
         let c1 = regenerate_initial_setup_code(&raw, now).unwrap();
         let c2 = regenerate_initial_setup_code(&raw, now + 1).unwrap();
         assert_ne!(c1, c2);
+        raw.execute(
+            "INSERT INTO apple_identity (id, issuer, subject, email_hint, linked_at_ms)
+             VALUES (1, 'https://appleid.apple.com', 'sub_synthetic_001', 'owner@example.test', ?1)",
+            rusqlite::params![i64::try_from(now).unwrap()],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT OR REPLACE INTO owner_state (id, user_id, apple_disabled, enrolled_at_ms, updated_at_ms)
+             VALUES (1, '00000000-0000-0000-0000-000000000001', 0, ?1, ?1)",
+            rusqlite::params![i64::try_from(now).unwrap()],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO audit_events (ts_ms, actor_kind, actor_id, action, target, outcome)
+             VALUES (?1, 'browser', 'owner', 'passkey.enroll', 'pk_0', 'ok')",
+            rusqlite::params![i64::try_from(now).unwrap()],
+        )
+        .unwrap();
     }
 
-    // 2. Reopen normally (runs v2 migration automatically!).
+    // 2. Reopen normally (runs v2 + v3 migrations automatically!).
     let db = SharedDb::open(&db_path, SyncMode::Normal).unwrap();
     let now = now_unix_ms();
     db.with_conn(|c| {
-        // Legacy credential still verifies with full scopes.
+        // Legacy CLI credential and API key still verify with full scopes.
         let cred = verify_bearer_token(c, "fc_legacy_v1_token_0123456789abcdef", now)?
-            .expect("legacy token must remain valid after v2 migration");
+            .expect("legacy token must remain valid after v2/v3 migration");
         assert_eq!(cred.id, "cli_legacy");
         assert!(cred.has_scope("tasks:read"));
+
+        let api_tok_check = format!("fk_{}", "a".repeat(32));
+        let ak = verify_bearer_token(c, &api_tok_check, now)?
+            .expect("legacy api key must remain valid after v2/v3 migration");
+        assert_eq!(ak.id, "ak_legacy");
+
+        // Owner state, Apple link, active session, and audit record survived intact.
+        let owner_count: i64 = c
+            .query_row("SELECT COUNT(*) FROM owner_state", [], |r| r.get(0))
+            .unwrap();
+        let apple_sub: String = c
+            .query_row("SELECT subject FROM apple_identity WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let sess_count: i64 = c
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        let audit_count: i64 = c
+            .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner_count, 1);
+        assert_eq!(apple_sub, "sub_synthetic_001");
+        assert_eq!(sess_count, 1);
+        assert_eq!(audit_count, 3); // 2 setup-code regen admin events + 1 seeded passkey event
 
         // Listing preserves legacy row with None metadata.
         let list = list_cli_installations(c)?;
@@ -368,6 +432,379 @@ async fn policy_whoami_compatibility_and_server_timing() {
     assert_eq!(w_bearer["actor_kind"], "api_key");
     assert_eq!(w_bearer["scopes"], json!(["tasks:read"]));
 
+    // 7. E2E PKCE flow with locked ClientMetadata (spoofed auth_method ignored, control chars stripped).
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = pkce_s256_challenge(verifier);
+    let pkce_start: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/pkce/start"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "code_challenge": challenge,
+                    "device_label": "iPhone",
+                    "scopes": ["tasks:read"],
+                    "metadata": {
+                        "installation_id": "inst_negative_1",
+                        "installation_nickname": "Bad Verifier",
+                        "credential_nickname": "Temp iOS",
+                        "client_app": "dayplan-ios",
+                        "client_version": "1.0.0",
+                        "platform": "ios",
+                        "arch": "arm64",
+                        "client_type": "native_ios",
+                        "auth_method": "spoofed"
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pkce_code = pkce_start["code"].as_str().unwrap().to_owned();
+
+    // Owner approves PKCE code.
+    let pkce_approve = http
+        .post(format!("{base}/api/v1/auth/pkce/approve"))
+        .header(header::ORIGIN, &base)
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({ "code": pkce_code }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pkce_approve.status(), StatusCode::OK);
+
+    // Negative: wrong verifier rejected without consuming code? (exchange removes entry -> test reuse too).
+    let bad_ex = http
+        .post(format!("{base}/api/v1/auth/pkce/exchange"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(
+            json!({
+                "code": pkce_code,
+                "code_verifier": "wrong_verifier_value_00000000000000000000000"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ex.status(), StatusCode::UNAUTHORIZED);
+
+    // Start + approve a second PKCE request for valid exchange + reuse check.
+    let pkce_start2: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/pkce/start"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "code_challenge": challenge,
+                    "device_label": "iPhone",
+                    "scopes": ["tasks:read"],
+                    "metadata": {
+                        "installation_id": "inst_shared_42",
+                        "installation_nickname": "Vasu\niPhone",
+                        "credential_nickname": "DayPlan\tiOS",
+                        "client_app": "dayplan-ios",
+                        "client_version": "1.0.0",
+                        "platform": "ios",
+                        "arch": "arm64",
+                        "client_type": "native_ios",
+                        "auth_method": "spoofed"
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pkce_code2 = pkce_start2["code"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http.post(format!("{base}/api/v1/auth/pkce/approve"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "code": pkce_code2 }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let ex_ok: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/pkce/exchange"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "code": pkce_code2, "code_verifier": verifier }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pkce_cli_id = ex_ok["cli_id"].as_str().unwrap().to_owned();
+    let pkce_token = ex_ok["token"].as_str().unwrap().to_owned();
+    assert_eq!(ex_ok["scopes"], json!(["tasks:read"]));
+
+    // Code reuse rejected.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/auth/pkce/exchange"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "code": pkce_code2, "code_verifier": verifier }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Owner inspects persisted metadata (auth_method forced to "pkce", control chars stripped).
+    let cli_meta: Value = serde_json::from_str(
+        &http
+            .get(format!("{base}/api/v1/auth/cli/{pkce_cli_id}"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cli_meta["auth_method"], "pkce");
+    assert_eq!(cli_meta["client_type"], "native_ios");
+    assert_eq!(cli_meta["installation_nickname"], "VasuiPhone");
+    assert_eq!(cli_meta["credential_nickname"], "DayPlaniOS");
+
+    // Scoped Bearer credential cannot read/manage unrelated credentials.
+    assert_eq!(
+        http.get(format!("{base}/api/v1/auth/cli/{pkce_cli_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", ro_key.token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Owner renames credential + installation.
+    let renamed: Value = serde_json::from_str(
+        &http
+            .patch(format!("{base}/api/v1/auth/cli/{pkce_cli_id}"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "installation_nickname": "iPhone 17",
+                    "credential_nickname": "Mobile App"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(renamed["installation_nickname"], "iPhone 17");
+    assert_eq!(renamed["credential_nickname"], "Mobile App");
+
+    // 8. E2E Device Authorization flow with ClientMetadata, lookup, slow_down, and install-wide revoke.
+    let dev_start: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/device/start"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "device_label": "MacBook",
+                    "scopes": ["tasks:read"],
+                    "metadata": {
+                        "installation_id": "inst_shared_42",
+                        "installation_nickname": "MacBook Pro",
+                        "credential_nickname": "Native macOS",
+                        "client_app": "dayplan-macos",
+                        "client_version": "1.0.0",
+                        "platform": "macos",
+                        "arch": "aarch64",
+                        "client_type": "native_macos",
+                        "auth_method": "spoofed"
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let dev_code = dev_start["device_code"].as_str().unwrap().to_owned();
+    let user_code = dev_start["user_code"].as_str().unwrap().to_owned();
+
+    // Owner lookup shows metadata before approval.
+    let lookup: Value = serde_json::from_str(
+        &http
+            .get(format!(
+                "{base}/api/v1/auth/device/lookup?user_code={user_code}"
+            ))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lookup["metadata"]["client_type"], "native_macos");
+
+    // First poll -> 202 authorization_pending; immediate second poll -> 429 slow_down.
+    let p1 = http
+        .post(format!("{base}/api/v1/auth/device/poll"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({ "device_code": dev_code }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::ACCEPTED);
+    let p2 = http
+        .post(format!("{base}/api/v1/auth/device/poll"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({ "device_code": dev_code }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(p2.headers().contains_key(header::RETRY_AFTER));
+    let p2_body: Value = serde_json::from_str(&p2.text().await.unwrap()).unwrap();
+    assert_eq!(p2_body["status"], "slow_down");
+
+    // Owner approves device code -> poll delivers token once with server-determined auth_method.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/auth/device/approve"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "user_code": user_code }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let p3: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/device/poll"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "device_code": dev_code }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p3["status"], "approved");
+    let dev_cli_id = p3["cli_id"].as_str().unwrap().to_owned();
+    let dev_meta: Value = serde_json::from_str(
+        &http
+            .get(format!("{base}/api/v1/auth/cli/{dev_cli_id}"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dev_meta["auth_method"], "device_flow");
+
+    // Second pickup returns expired_token.
+    let p4: Value = serde_json::from_str(
+        &http
+            .post(format!("{base}/api/v1/auth/device/poll"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "device_code": dev_code }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p4["status"], "expired_token");
+
+    // Installation-wide revoke revokes both PKCE + Device credentials sharing inst_shared_42.
+    let rev_inst: Value = serde_json::from_str(
+        &http
+            .delete(format!("{base}/api/v1/auth/installations/inst_shared_42"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev_inst["revoked_count"], 2);
+    assert_eq!(
+        http.get(format!("{base}/api/v1/auth/whoami"))
+            .header(header::AUTHORIZATION, format!("Bearer {pkce_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     db.shutdown();
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn compatibility_config_validation_rejects_invalid_policies() {
+    let mut cfg = CompatibilityConfig::default_for("demo", "0.2.0-dev.1");
+    cfg.clients.insert(
+        "native_ios".into(),
+        CliCompatibility {
+            minimum_version: Some("1.0.0".into()),
+            recommended_version: Some("1.2.0".into()),
+        },
+    );
+    assert!(cfg.validate().is_ok());
+
+    let mut bad_app = cfg.clone();
+    bad_app.application = "   ".into();
+    assert!(bad_app.validate().is_err());
+
+    let mut bad_pref = cfg.clone();
+    bad_pref.preferred_api_version = "v2".into();
+    assert!(bad_pref.validate().is_err());
+
+    let mut bad_ver = cfg;
+    bad_ver.server_version = "bad version!".into();
+    assert!(bad_ver.validate().is_err());
 }

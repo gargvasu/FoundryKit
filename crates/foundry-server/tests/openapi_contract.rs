@@ -94,4 +94,30 @@ fn foundry_openapi_contract_is_complete_and_valid() {
             assert!(schemas.contains_key(name), "unresolved schema ref {r}");
         }
     }
+
+    // Every 200/201/202 JSON response must define a content schema (no untyped success responses).
+    let mut path_count = 0usize;
+    let mut op_count = 0usize;
+    for (p, item) in paths {
+        path_count += 1;
+        for (method, op) in item.as_object().unwrap() {
+            op_count += 1;
+            let responses = op["responses"].as_object().unwrap();
+            for code in ["200", "201", "202"] {
+                if let Some(resp) = responses.get(code) {
+                    assert!(
+                        resp.get("content").is_some(),
+                        "missing content schema for {code} on {method} {p}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(path_count >= 30, "expected >= 30 paths, got {path_count}");
+    assert!(op_count >= 35, "expected >= 35 ops, got {op_count}");
+    assert!(
+        schemas.len() >= 25,
+        "expected >= 25 schemas, got {}",
+        schemas.len()
+    );
 }

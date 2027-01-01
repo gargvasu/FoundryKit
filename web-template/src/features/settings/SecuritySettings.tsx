@@ -66,6 +66,10 @@ function fmtTime(ms?: number | null): string {
   return new Date(ms).toLocaleString()
 }
 
+function currentTimeMs(): number {
+  return Date.now()
+}
+
 /**
  * Reusable single-owner security, credentials, health, and audit management screen.
  * Application business settings remain separate in each generated app.
@@ -99,6 +103,13 @@ export function SecuritySettings({
   const [pendingDevice, setPendingDevice] = useState<PendingDeviceInfo | null>(
     null,
   )
+  const [editingCliId, setEditingCliId] = useState<string | null>(null)
+  const [editInstNick, setEditInstNick] = useState('')
+  const [editCredNick, setEditCredNick] = useState('')
+  const [confirmInstallRevoke, setConfirmInstallRevoke] = useState<
+    string | null
+  >(null)
+  const [nowMs, setNowMs] = useState(currentTimeMs)
 
   const loadAll = async () => {
     try {
@@ -116,6 +127,7 @@ export function SecuritySettings({
       setCliList(clis)
       setAudit(aud)
       setApple(ap)
+      setNowMs(currentTimeMs())
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load security state')
     }
@@ -365,12 +377,31 @@ export function SecuritySettings({
           </Button>
         </div>
         {pendingDevice && (
-          <div className="flex items-center justify-between rounded-xl border p-2.5 text-sm">
+          <div className="flex flex-col gap-2 rounded-xl border p-2.5 text-sm sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <div className="font-medium">{pendingDevice.device_label}</div>
+              <div className="font-medium">
+                {pendingDevice.metadata?.installation_nickname
+                  ? `${pendingDevice.metadata.installation_nickname} / ${pendingDevice.metadata.credential_nickname || pendingDevice.device_label}`
+                  : pendingDevice.device_label}
+              </div>
               <div className="text-xs text-muted-foreground">
                 Scopes: {pendingDevice.scopes.join(', ') || 'none'}
               </div>
+              {pendingDevice.metadata && (
+                <div className="text-xs text-muted-foreground">
+                  {[
+                    pendingDevice.metadata.client_app,
+                    pendingDevice.metadata.client_version &&
+                      `v${pendingDevice.metadata.client_version}`,
+                    pendingDevice.metadata.platform &&
+                      pendingDevice.metadata.arch &&
+                      `${pendingDevice.metadata.platform}/${pendingDevice.metadata.arch}`,
+                    pendingDevice.metadata.client_type,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
             </div>
             <div className="flex gap-2">
               <Button
@@ -403,33 +434,203 @@ export function SecuritySettings({
           </div>
         )}
         <ul className="flex flex-col gap-2 text-sm">
-          {cliList.map((c) => (
-            <li
-              key={c.id}
-              className="flex items-center justify-between rounded-xl border p-2.5"
-            >
-              <div>
-                <div className="font-medium">
-                  {c.device_label} {c.revoked_at_ms ? '(revoked)' : ''}
+          {cliList.map((c) => {
+            const isExpired =
+              !c.revoked_at_ms &&
+              c.expires_at_ms != null &&
+              c.expires_at_ms <= nowMs
+            const heading = c.installation_nickname
+              ? `${c.installation_nickname} / ${c.credential_nickname || c.device_label}`
+              : c.credential_nickname || c.device_label
+            const clientInfo = [
+              c.client_app,
+              c.client_version ? `v${c.client_version}` : null,
+              c.platform && c.arch
+                ? `${c.platform}/${c.arch}`
+                : c.platform || c.arch,
+              c.client_type,
+              c.auth_method,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            const isEditing = editingCliId === c.id
+            const isConfirmingInstall =
+              c.installation_id != null &&
+              confirmInstallRevoke === c.installation_id
+            return (
+              <li
+                key={c.id}
+                className="flex flex-col gap-2 rounded-xl border p-2.5"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="font-medium break-words">
+                      {heading}{' '}
+                      {c.revoked_at_ms
+                        ? '(revoked)'
+                        : isExpired
+                          ? '(expired)'
+                          : ''}
+                    </div>
+                    {clientInfo && (
+                      <div className="text-xs text-muted-foreground">
+                        {clientInfo}
+                      </div>
+                    )}
+                    <div className="text-xs text-muted-foreground">
+                      Scopes: {c.scopes.join(', ') || 'none'}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      Created: {fmtTime(c.created_at_ms)} · Last used:{' '}
+                      {fmtTime(c.last_used_at_ms)}
+                      {c.expires_at_ms
+                        ? ` · Expires: ${fmtTime(c.expires_at_ms)}`
+                        : ''}
+                    </div>
+                  </div>
+                  {!c.revoked_at_ms && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingCliId(isEditing ? null : c.id)
+                          setEditInstNick(c.installation_nickname || '')
+                          setEditCredNick(
+                            c.credential_nickname || c.device_label,
+                          )
+                          setConfirmInstallRevoke(null)
+                        }}
+                      >
+                        Rename
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          void runAction(() => authApi.revokeCli(c.id))
+                        }}
+                      >
+                        Revoke
+                      </Button>
+                      {c.installation_id && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmInstallRevoke(
+                              isConfirmingInstall
+                                ? null
+                                : (c.installation_id ?? null),
+                            )
+                          }}
+                        >
+                          Revoke installation
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div className="text-xs text-muted-foreground">
-                  Scopes: {c.scopes.join(', ') || 'none'}
-                </div>
-              </div>
-              {!c.revoked_at_ms && (
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => {
-                    void runAction(() => authApi.revokeCli(c.id))
-                  }}
-                >
-                  Revoke
-                </Button>
-              )}
-            </li>
-          ))}
+                {isEditing && (
+                  <div className="flex flex-col gap-2 border-t pt-2">
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor={`inst-nick-${c.id}`}>
+                          Installation nickname
+                        </Label>
+                        <Input
+                          id={`inst-nick-${c.id}`}
+                          value={editInstNick}
+                          onChange={(e) => {
+                            setEditInstNick(e.target.value)
+                          }}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor={`cred-nick-${c.id}`}>
+                          Credential nickname
+                        </Label>
+                        <Input
+                          id={`cred-nick-${c.id}`}
+                          value={editCredNick}
+                          onChange={(e) => {
+                            setEditCredNick(e.target.value)
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <Button
+                        variant="tint"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          void runAction(async () => {
+                            await authApi.renameCli(c.id, {
+                              installation_nickname:
+                                editInstNick.trim() || undefined,
+                              credential_nickname:
+                                editCredNick.trim() || undefined,
+                            })
+                            setEditingCliId(null)
+                          })
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingCliId(null)
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {isConfirmingInstall && c.installation_id && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 p-2 text-xs">
+                    <span>
+                      Revoke all active credentials for this installation?
+                    </span>
+                    <div className="flex gap-1.5">
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          const targetId = c.installation_id
+                          if (!targetId) return
+                          void runAction(async () => {
+                            await authApi.revokeInstallation(targetId)
+                            setConfirmInstallRevoke(null)
+                          })
+                        }}
+                      >
+                        Confirm revoke all
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          setConfirmInstallRevoke(null)
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </li>
+            )
+          })}
         </ul>
       </Card>
 
