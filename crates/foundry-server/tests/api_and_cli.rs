@@ -177,6 +177,38 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
     assert_eq!(st, StatusCode::OK);
     assert!(doc["paths"]["/api/v1/auth/status"].is_object());
 
+    // When swagger-ui is enabled, verify vendored docs HTML and init.js are served securely.
+    if cfg!(feature = "swagger-ui") {
+        let html_resp = http
+            .get(format!("{base}/api/v1/docs/"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert_eq!(html_resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            html_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        let html = html_resp.text().await.unwrap();
+        assert!(html.contains("./swagger-ui-bundle.js"));
+        assert!(html.contains("./init.js"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("http://"));
+
+        let init_resp = http
+            .get(format!("{base}/api/v1/docs/init.js"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let init_js = init_resp.text().await.unwrap();
+        assert!(init_js.contains("/api/v1/openapi.json"));
+        assert!(init_js.contains("persistAuthorization: false"));
+    }
+
     // API key create -> rotate -> revoke.
     let (st, _, key) = req(
         &base,
