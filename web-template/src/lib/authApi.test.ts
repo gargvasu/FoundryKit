@@ -31,7 +31,7 @@ describe('authApi outgoing HTTP URLs', () => {
     await authApi.cliList()
     await authApi.revokeCli('cli_1')
     await authApi.lookupDevice('ABCD-1234')
-    await authApi.approveDevice('ABCD-1234', ['read'])
+    await authApi.approveDevice('ABCD-1234')
     await authApi.denyDevice('ABCD-1234')
     await authApi.audit(10)
     await authApi.logout()
