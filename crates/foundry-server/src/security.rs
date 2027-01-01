@@ -318,6 +318,21 @@ pub async fn require_policy(
                     return ApiError::insufficient_scope(&missing).into_response();
                 }
                 let key = format!("cred:{}", cred.id);
+                if cred.kind == foundry_auth::CredentialKind::Cli {
+                    let source_ip =
+                        crate::ratelimit::client_ip_key(headers, None, shared.trusted_proxy_hops);
+                    let cred_id = cred.id.clone();
+                    if let Err(err) = shared.auth.db().with_conn(|c| {
+                        foundry_auth::record_credential_source_ip(
+                            c,
+                            &cred_id,
+                            &source_ip,
+                            foundry_auth::now_unix_ms(),
+                        )
+                    }) {
+                        tracing::warn!(error = %err, "failed to record cli source ip");
+                    }
+                }
                 request.extensions_mut().insert(cred);
                 key
             } else if let Some(session) = shared.verify_session(headers) {

@@ -468,13 +468,80 @@ async fn policy_whoami_compatibility_and_server_timing() {
     .unwrap();
     let pkce_code = pkce_start["code"].as_str().unwrap().to_owned();
 
-    // Owner approves PKCE code.
+    async fn issue_proof(
+        soft: &mut SoftPasskey,
+        http: reqwest::Client,
+        base: String,
+        cookie: String,
+        kind: &'static str,
+        req_id: String,
+        scopes: Vec<&'static str>,
+    ) -> String {
+        let s: Value = serde_json::from_str(
+            &http
+                .post(format!("{base}/api/v1/auth/reauth/start"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let opts = serde_json::from_value(s["options"].clone()).unwrap();
+        let assertion = soft
+            .do_authentication(reqwest::Url::parse(&base).unwrap(), opts)
+            .unwrap();
+        let f: Value = serde_json::from_str(
+            &http
+                .post(format!("{base}/api/v1/auth/reauth/finish"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    json!({
+                        "token": s["token"],
+                        "credential": assertion,
+                        "binding": {
+                            "request_kind": kind,
+                            "request_id": req_id,
+                            "granted_scopes": scopes
+                        }
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        f["fresh_auth_proof"].as_str().unwrap().to_owned()
+    }
+
+    // Owner approves PKCE code (requires fresh WebAuthn proof).
+    let pkce_proof1 = issue_proof(
+        &mut soft,
+        http.clone(),
+        base.clone(),
+        cookie.clone(),
+        "pkce",
+        pkce_code.clone(),
+        vec!["tasks:read"],
+    )
+    .await;
     let pkce_approve = http
         .post(format!("{base}/api/v1/auth/pkce/approve"))
         .header(header::ORIGIN, &base)
         .header(header::COOKIE, &cookie)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(json!({ "code": pkce_code }).to_string())
+        .body(json!({ "code": pkce_code, "fresh_auth_proof": pkce_proof1 }).to_string())
         .send()
         .await
         .unwrap();
@@ -529,12 +596,22 @@ async fn policy_whoami_compatibility_and_server_timing() {
     )
     .unwrap();
     let pkce_code2 = pkce_start2["code"].as_str().unwrap().to_owned();
+    let pkce_proof2 = issue_proof(
+        &mut soft,
+        http.clone(),
+        base.clone(),
+        cookie.clone(),
+        "pkce",
+        pkce_code2.clone(),
+        vec!["tasks:read"],
+    )
+    .await;
     assert_eq!(
         http.post(format!("{base}/api/v1/auth/pkce/approve"))
             .header(header::ORIGIN, &base)
             .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(json!({ "code": pkce_code2 }).to_string())
+            .body(json!({ "code": pkce_code2, "fresh_auth_proof": pkce_proof2 }).to_string())
             .send()
             .await
             .unwrap()
@@ -698,12 +775,22 @@ async fn policy_whoami_compatibility_and_server_timing() {
     assert_eq!(p2_body["status"], "slow_down");
 
     // Owner approves device code -> poll delivers token once with server-determined auth_method.
+    let dev_proof = issue_proof(
+        &mut soft,
+        http.clone(),
+        base.clone(),
+        cookie.clone(),
+        "device",
+        user_code.clone(),
+        vec!["tasks:read"],
+    )
+    .await;
     assert_eq!(
         http.post(format!("{base}/api/v1/auth/device/approve"))
             .header(header::ORIGIN, &base)
             .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(json!({ "user_code": user_code }).to_string())
+            .body(json!({ "user_code": user_code, "fresh_auth_proof": dev_proof }).to_string())
             .send()
             .await
             .unwrap()

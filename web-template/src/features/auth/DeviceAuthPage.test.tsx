@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as passkeys from '@/features/auth/passkeys'
 import { authApi } from '@/lib/authApi'
 import { DeviceAuthPage } from './DeviceAuthPage'
 
@@ -9,7 +10,7 @@ describe('DeviceAuthPage', () => {
     window.history.replaceState({}, '', '/')
   })
 
-  it('prefills user_code, displays metadata and scopes, and approves only after click', async () => {
+  it('prefills user_code, supports scope reduction, requires fresh passkey, and approves', async () => {
     window.history.replaceState({}, '', '/auth/device?user_code=abcd-1234')
     const lookupSpy = vi.spyOn(authApi, 'lookupDevice').mockResolvedValue({
       device_label: 'Personal Mac',
@@ -22,23 +23,41 @@ describe('DeviceAuthPage', () => {
         arch: 'aarch64',
       },
     })
+    const reauthSpy = vi
+      .spyOn(passkeys, 'reauthenticateWithPasskey')
+      .mockResolvedValue('reauth_proof_123')
     const approveSpy = vi
       .spyOn(authApi, 'approveDevice')
       .mockResolvedValue({ cli_id: 'cli_123' })
 
-    render(<DeviceAuthPage appName="DayPlan" />)
+    render(<DeviceAuthPage appName="DayPlan" mode="device" />)
 
     await waitFor(() => {
       expect(lookupSpy).toHaveBeenCalledWith('ABCD-1234')
     })
     expect(await screen.findByText('Personal Mac')).toBeInTheDocument()
-    expect(screen.getByText('tasks:read')).toBeInTheDocument()
-    expect(screen.getByText('tasks:write')).toBeInTheDocument()
     expect(approveSpy).not.toHaveBeenCalled()
+
+    // Reduce scope by unchecking tasks:write
+    const writeCheckbox = screen.getByRole('checkbox', { name: 'tasks:write' })
+    fireEvent.click(writeCheckbox)
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('Device approved')).toBeInTheDocument()
-    expect(approveSpy).toHaveBeenCalledWith('ABCD-1234')
+    expect(reauthSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request_kind: 'device',
+        request_id: 'ABCD-1234',
+        granted_scopes: ['tasks:read'],
+      }),
+    )
+    expect(approveSpy).toHaveBeenCalledWith(
+      'ABCD-1234',
+      expect.objectContaining({
+        granted_scopes: ['tasks:read'],
+        fresh_auth_proof: 'reauth_proof_123',
+      }),
+    )
   })
 
   it('supports manual lookup and explicit denial', async () => {
@@ -51,7 +70,7 @@ describe('DeviceAuthPage', () => {
       .spyOn(authApi, 'denyDevice')
       .mockResolvedValue(undefined)
 
-    render(<DeviceAuthPage appName="FoundryKit" />)
+    render(<DeviceAuthPage appName="FoundryKit" mode="device" />)
     fireEvent.change(screen.getByLabelText('Device code'), {
       target: { value: 'wxyz-5678' },
     })
@@ -68,7 +87,7 @@ describe('DeviceAuthPage', () => {
       new Error('device code not found or expired'),
     )
     window.history.replaceState({}, '', '/auth/device?user_code=DEAD-BEEF')
-    render(<DeviceAuthPage appName="FoundryKit" />)
+    render(<DeviceAuthPage appName="FoundryKit" mode="device" />)
     expect(
       await screen.findByText('device code not found or expired'),
     ).toBeInTheDocument()

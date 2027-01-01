@@ -31,6 +31,8 @@ vi.mock('@/lib/authApi', () => ({
       installation_id: 'inst_1',
       revoked_count: 2,
     }),
+    revokeAllCli: vi.fn().mockResolvedValue({ revoked_count: 2 }),
+    clearCliMetadata: vi.fn().mockResolvedValue(undefined),
     audit: vi.fn().mockResolvedValue([]),
     appleStatus: vi.fn().mockResolvedValue({
       configured: false,
@@ -83,8 +85,10 @@ describe('SecuritySettings', () => {
     ])
 
     render(<SecuritySettings appName="DayPlan" onSignedOut={() => {}} />)
+    expect(await screen.findByText('Mac Mini M4')).toBeInTheDocument()
+    expect(screen.getByText('Personal CLI')).toBeInTheDocument()
     expect(
-      await screen.findByText('Mac Mini M4 / Personal CLI'),
+      screen.getByText(/Installation ID: inst_1 · 1 active \/ 1 total/),
     ).toBeInTheDocument()
     expect(
       screen.getByText(
@@ -116,9 +120,33 @@ describe('SecuritySettings', () => {
     expect(
       screen.getByText('Revoke all active credentials for this installation?'),
     ).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke all' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm revoke installation' }),
+    )
     await waitFor(() => {
       expect(authApi.revokeInstallation).toHaveBeenCalledWith('inst_1')
+    })
+
+    // Revoke all CLI credentials requires explicit confirmation
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Revoke all CLI credentials' }),
+    )
+    expect(
+      screen.getByText('Revoke all 2 active CLI credentials?'),
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke all' }))
+    await waitFor(() => {
+      expect(authApi.revokeAllCli).toHaveBeenCalled()
+    })
+
+    // Clear metadata action calls backend endpoint
+    const clearBtn = screen.getAllByRole('button', {
+      name: 'Clear metadata',
+    })[0]
+    expect(clearBtn).toBeDefined()
+    if (clearBtn) fireEvent.click(clearBtn)
+    await waitFor(() => {
+      expect(authApi.clearCliMetadata).toHaveBeenCalledWith('cli_meta')
     })
   })
 })

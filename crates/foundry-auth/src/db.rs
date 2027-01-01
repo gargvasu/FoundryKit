@@ -160,6 +160,7 @@ ALTER TABLE device_auth_requests ADD COLUMN metadata_json TEXT;
 ALTER TABLE cli_installations ADD COLUMN idle_timeout_secs INTEGER;
 ALTER TABLE cli_installations ADD COLUMN initial_source_ip TEXT;
 ALTER TABLE cli_installations ADD COLUMN latest_source_ip TEXT;
+ALTER TABLE cli_installations ADD COLUMN source_ip_updated_at_ms INTEGER;
 ALTER TABLE cli_installations ADD COLUMN network_metadata_json TEXT;
 ALTER TABLE cli_installations ADD COLUMN privacy_mode TEXT;
 "#,

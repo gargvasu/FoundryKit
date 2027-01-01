@@ -259,7 +259,45 @@ async fn full_m8_security_acceptance_suite() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // 4. API key creation + scope enforcement.
+    // 4. API key creation + scope enforcement (requires fresh WebAuthn proof).
+    let (st, _, re_s) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/start",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ro_opts: RequestChallengeResponse =
+        serde_json::from_value(re_s["options"].clone()).unwrap();
+    let ro_assert = pk1
+        .do_authentication(Url::parse(&base).unwrap(), ro_opts)
+        .unwrap();
+    let (st, _, re_f) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/finish",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({
+            "token": re_s["token"],
+            "credential": ro_assert,
+            "binding": {
+                "request_kind": "api_key",
+                "request_id": "ReadOnlyBot",
+                "granted_scopes": ["notes:read"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ak_proof = re_f["fresh_auth_proof"].as_str().unwrap().to_owned();
     let (st, _, key) = call(
         &http,
         &base,
@@ -268,7 +306,7 @@ async fn full_m8_security_acceptance_suite() {
         Some(&session_cookie),
         None,
         Some(&base),
-        Some(json!({ "label": "ReadOnlyBot", "scopes": ["notes:read"] })),
+        Some(json!({ "label": "ReadOnlyBot", "scopes": ["notes:read"], "fresh_auth_proof": ak_proof })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -306,6 +344,44 @@ async fn full_m8_security_acceptance_suite() {
         .device_start("HeadlessCLI", &["notes:read".into()])
         .await
         .unwrap();
+    let (st, _, re_s) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/start",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dv_opts: RequestChallengeResponse =
+        serde_json::from_value(re_s["options"].clone()).unwrap();
+    let dv_assert = pk1
+        .do_authentication(Url::parse(&base).unwrap(), dv_opts)
+        .unwrap();
+    let (st, _, re_f) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/finish",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({
+            "token": re_s["token"],
+            "credential": dv_assert,
+            "binding": {
+                "request_kind": "device",
+                "request_id": dstart.user_code,
+                "granted_scopes": ["notes:read"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dv_proof = re_f["fresh_auth_proof"].as_str().unwrap().to_owned();
     let (st, _, _) = call(
         &http,
         &base,
@@ -314,7 +390,7 @@ async fn full_m8_security_acceptance_suite() {
         Some(&session_cookie),
         None,
         Some(&base),
-        Some(json!({ "user_code": dstart.user_code })),
+        Some(json!({ "user_code": dstart.user_code, "fresh_auth_proof": dv_proof })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -344,6 +420,44 @@ async fn full_m8_security_acceptance_suite() {
         .pkce_start(&challenge, "BrowserCLI", &["notes:read".into()])
         .await
         .unwrap();
+    let (st, _, re_s) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/start",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pk_opts: RequestChallengeResponse =
+        serde_json::from_value(re_s["options"].clone()).unwrap();
+    let pk_assert = pk1
+        .do_authentication(Url::parse(&base).unwrap(), pk_opts)
+        .unwrap();
+    let (st, _, re_f) = call(
+        &http,
+        &base,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/finish",
+        Some(&session_cookie),
+        None,
+        Some(&base),
+        Some(json!({
+            "token": re_s["token"],
+            "credential": pk_assert,
+            "binding": {
+                "request_kind": "pkce",
+                "request_id": pkce_code,
+                "granted_scopes": ["notes:read"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pk_proof = re_f["fresh_auth_proof"].as_str().unwrap().to_owned();
     let (st, _, _) = call(
         &http,
         &base,
@@ -352,7 +466,7 @@ async fn full_m8_security_acceptance_suite() {
         Some(&session_cookie),
         None,
         Some(&base),
-        Some(json!({ "code": pkce_code })),
+        Some(json!({ "code": pkce_code, "fresh_auth_proof": pk_proof })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

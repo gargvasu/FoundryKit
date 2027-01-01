@@ -109,6 +109,7 @@ export function SecuritySettings({
   const [confirmInstallRevoke, setConfirmInstallRevoke] = useState<
     string | null
   >(null)
+  const [confirmRevokeAllCli, setConfirmRevokeAllCli] = useState(false)
   const [nowMs, setNowMs] = useState(currentTimeMs)
 
   const loadAll = async () => {
@@ -409,7 +410,17 @@ export function SecuritySettings({
                 size="sm"
                 onClick={() => {
                   void runAction(async () => {
-                    await authApi.approveDevice(deviceCode.trim())
+                    const code = deviceCode.trim().toUpperCase()
+                    const scopes = pendingDevice.scopes.slice().sort()
+                    const proof = await reauthenticateWithPasskey({
+                      request_kind: 'device',
+                      request_id: code,
+                      granted_scopes: scopes,
+                    })
+                    await authApi.approveDevice(code, {
+                      granted_scopes: scopes,
+                      fresh_auth_proof: proof,
+                    })
                     setPendingDevice(null)
                     setDeviceCode('')
                   })
@@ -433,15 +444,35 @@ export function SecuritySettings({
             </div>
           </div>
         )}
-        <ul className="flex flex-col gap-2 text-sm">
-          {cliList.map((c) => {
+        {(() => {
+          const activeCliCount = cliList.filter((c) => !c.revoked_at_ms).length
+          const groups = new Map<
+            string,
+            { label: string; installationId: string | null; items: CliSummary[] }
+          >()
+          for (const c of cliList) {
+            const key = c.installation_id ?? `__ungrouped__:${c.id}`
+            const existing = groups.get(key)
+            if (existing) {
+              existing.items.push(c)
+            } else {
+              groups.set(key, {
+                label:
+                  c.installation_nickname ||
+                  (c.installation_id
+                    ? `Installation ${c.installation_id.slice(0, 8)}`
+                    : c.credential_nickname || c.device_label),
+                installationId: c.installation_id ?? null,
+                items: [c],
+              })
+            }
+          }
+          const renderCliItem = (c: CliSummary) => {
             const isExpired =
               !c.revoked_at_ms &&
               c.expires_at_ms != null &&
               c.expires_at_ms <= nowMs
-            const heading = c.installation_nickname
-              ? `${c.installation_nickname} / ${c.credential_nickname || c.device_label}`
-              : c.credential_nickname || c.device_label
+            const heading = c.credential_nickname || c.device_label
             const clientInfo = [
               c.client_app,
               c.client_version ? `v${c.client_version}` : null,
@@ -454,9 +485,6 @@ export function SecuritySettings({
               .filter(Boolean)
               .join(' · ')
             const isEditing = editingCliId === c.id
-            const isConfirmingInstall =
-              c.installation_id != null &&
-              confirmInstallRevoke === c.installation_id
             return (
               <li
                 key={c.id}
@@ -486,7 +514,21 @@ export function SecuritySettings({
                       {c.expires_at_ms
                         ? ` · Expires: ${fmtTime(c.expires_at_ms)}`
                         : ''}
+                      {c.idle_timeout_secs
+                        ? ` · Idle: ${String(Math.round(c.idle_timeout_secs / 86_400))}d`
+                        : ''}
                     </div>
+                    {(c.initial_source_ip || c.latest_source_ip) && (
+                      <div className="text-xs text-muted-foreground">
+                        Server-observed IP:{' '}
+                        {c.latest_source_ip ?? c.initial_source_ip}
+                        {c.initial_source_ip &&
+                        c.latest_source_ip &&
+                        c.initial_source_ip !== c.latest_source_ip
+                          ? ` (initial: ${c.initial_source_ip})`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                   {!c.revoked_at_ms && (
                     <div className="flex flex-wrap gap-1.5">
@@ -506,6 +548,16 @@ export function SecuritySettings({
                         Rename
                       </Button>
                       <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          void runAction(() => authApi.clearCliMetadata(c.id))
+                        }}
+                      >
+                        Clear metadata
+                      </Button>
+                      <Button
                         variant="destructive"
                         size="sm"
                         disabled={busy}
@@ -515,22 +567,6 @@ export function SecuritySettings({
                       >
                         Revoke
                       </Button>
-                      {c.installation_id && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setConfirmInstallRevoke(
-                              isConfirmingInstall
-                                ? null
-                                : (c.installation_id ?? null),
-                            )
-                          }}
-                        >
-                          Revoke installation
-                        </Button>
-                      )}
                     </div>
                   )}
                 </div>
@@ -594,44 +630,142 @@ export function SecuritySettings({
                     </div>
                   </div>
                 )}
-                {isConfirmingInstall && c.installation_id && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 p-2 text-xs">
-                    <span>
-                      Revoke all active credentials for this installation?
-                    </span>
-                    <div className="flex gap-1.5">
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => {
-                          const targetId = c.installation_id
-                          if (!targetId) return
-                          void runAction(async () => {
-                            await authApi.revokeInstallation(targetId)
-                            setConfirmInstallRevoke(null)
-                          })
-                        }}
-                      >
-                        Confirm revoke all
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => {
-                          setConfirmInstallRevoke(null)
-                        }}
-                      >
-                        Cancel
-                      </Button>
-                    </div>
-                  </div>
-                )}
               </li>
             )
-          })}
-        </ul>
+          }
+          return (
+            <div className="flex flex-col gap-3">
+              {Array.from(groups.entries()).map(([key, group]) => {
+                const activeInGroup = group.items.filter(
+                  (c) => !c.revoked_at_ms,
+                ).length
+                const isConfirmingInstall =
+                  group.installationId != null &&
+                  confirmInstallRevoke === group.installationId
+                return (
+                  <div
+                    key={key}
+                    className="flex flex-col gap-2 rounded-xl border p-2.5 text-sm"
+                  >
+                    {group.installationId && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold break-words">
+                            {group.label}
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            Installation ID: {group.installationId} ·{' '}
+                            {activeInGroup} active / {group.items.length} total
+                          </div>
+                        </div>
+                        {activeInGroup > 0 && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setConfirmInstallRevoke(
+                                isConfirmingInstall
+                                  ? null
+                                  : group.installationId,
+                              )
+                            }}
+                          >
+                            Revoke installation
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {isConfirmingInstall && group.installationId && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 p-2 text-xs">
+                        <span>
+                          Revoke all active credentials for this installation?
+                        </span>
+                        <div className="flex gap-1.5">
+                          <Button
+                            variant="destructive"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              const targetId = group.installationId
+                              if (!targetId) return
+                              void runAction(async () => {
+                                await authApi.revokeInstallation(targetId)
+                                setConfirmInstallRevoke(null)
+                              })
+                            }}
+                          >
+                            Confirm revoke installation
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setConfirmInstallRevoke(null)
+                            }}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    <ul className="flex flex-col gap-2">
+                      {group.items.map(renderCliItem)}
+                    </ul>
+                  </div>
+                )
+              })}
+              {activeCliCount > 0 && (
+                <div className="flex flex-col gap-2 border-t pt-2">
+                  {confirmRevokeAllCli ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 p-2 text-xs">
+                      <span>
+                        Revoke all {activeCliCount} active CLI credentials?
+                      </span>
+                      <div className="flex gap-1.5">
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            void runAction(async () => {
+                              await authApi.revokeAllCli()
+                              setConfirmRevokeAllCli(false)
+                            })
+                          }}
+                        >
+                          Confirm revoke all
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmRevokeAllCli(false)
+                          }}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmRevokeAllCli(true)
+                      }}
+                    >
+                      Revoke all CLI credentials
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })()}
       </Card>
 
       <Card title="API Keys" icon={<KeyRound className="size-4" />}>
@@ -663,14 +797,18 @@ export function SecuritySettings({
           disabled={busy || newKeyLabel.trim() === ''}
           onClick={() => {
             void runAction(async () => {
+              const label = newKeyLabel.trim()
               const scopes = newKeyScopes
                 .split(',')
                 .map((s) => s.trim())
                 .filter(Boolean)
-              const issued = await authApi.createApiKey(
-                newKeyLabel.trim(),
-                scopes,
-              )
+                .sort()
+              const proof = await reauthenticateWithPasskey({
+                request_kind: 'api_key',
+                request_id: label,
+                granted_scopes: scopes,
+              })
+              const issued = await authApi.createApiKey(label, scopes, proof)
               setIssuedKey(issued)
               setNewKeyLabel('')
             })

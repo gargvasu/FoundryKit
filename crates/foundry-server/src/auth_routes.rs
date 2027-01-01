@@ -382,18 +382,71 @@ async fn reauth_start(
     Ok(Json(Challenge { token, options }))
 }
 
+fn hash_session(session: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(session.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Deserialize)]
+struct FreshAuthBindingBody {
+    request_kind: String,
+    request_id: String,
+    #[serde(default)]
+    granted_scopes: Vec<String>,
+    expires_at_ms: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ReauthFinishBody {
+    token: String,
+    credential: AssertionCredential,
+    #[serde(default)]
+    binding: Option<FreshAuthBindingBody>,
+}
+
+#[derive(Serialize)]
+struct ReauthProofResponse {
+    fresh_auth_proof: String,
+}
+
 async fn reauth_finish(
     State(s): State<AuthShared>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let session = require_owner_session(&s, &headers)?;
-    let req: LoginFinishBody =
+    let req: ReauthFinishBody =
         serde_json::from_slice(&body).map_err(|_| map_auth_error(AuthError::VerificationFailed))?;
     s.auth
         .reauth_finish(&session, &req.token, &req.credential)
         .map_err(map_auth_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    if let Some(binding) = req.binding {
+        let req_id = if binding.request_kind == "device" {
+            binding.request_id.trim().to_ascii_uppercase()
+        } else {
+            binding.request_id.trim().to_owned()
+        };
+        let proof = s
+            .broker
+            .issue_fresh_proof(
+                hash_session(&session),
+                binding.request_kind.trim(),
+                &req_id,
+                &binding.granted_scopes,
+                binding.expires_at_ms,
+                binding.idle_timeout_secs,
+            )
+            .map_err(map_auth_error)?;
+        return Ok(Json(ReauthProofResponse {
+            fresh_auth_proof: proof,
+        })
+        .into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn list_passkeys(
@@ -476,6 +529,8 @@ struct CreateApiKeyBody {
     #[serde(default)]
     scopes: Vec<String>,
     expires_at_ms: Option<u64>,
+    #[serde(default)]
+    fresh_auth_proof: Option<String>,
 }
 
 async fn create_api_key(
@@ -483,8 +538,24 @@ async fn create_api_key(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<foundry_auth::IssuedApiKey>), ApiError> {
-    require_owner_session(&s, &headers)?;
+    let session = require_owner_session(&s, &headers)?;
     let req: CreateApiKeyBody = parse(&body)?;
+    let proof = req
+        .fresh_auth_proof
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| map_auth_error(AuthError::ReauthRequired))?;
+    s.broker
+        .consume_fresh_proof(
+            proof,
+            hash_session(&session),
+            "api_key",
+            req.label.trim(),
+            &req.scopes,
+            req.expires_at_ms,
+            None,
+        )
+        .map_err(map_auth_error)?;
     let now = now_unix_ms();
     let issued = s
         .auth
@@ -619,6 +690,25 @@ async fn device_poll(State(s): State<AuthShared>, headers: HeaderMap, body: Byte
             }
             resp
         }
+        Ok(DevicePollResult::Approved {
+            cli_id,
+            token,
+            scopes,
+        }) => {
+            if let Err(err) = s
+                .auth
+                .db()
+                .with_conn(|c| foundry_auth::record_credential_source_ip(c, &cli_id, &key, now))
+            {
+                tracing::warn!(error = %err, "failed to record initial device source ip");
+            }
+            Json(DevicePollResult::Approved {
+                cli_id,
+                token,
+                scopes,
+            })
+            .into_response()
+        }
         Ok(other) => Json(other).into_response(),
         Err(e) => map_auth_error(e).into_response(),
     }
@@ -648,7 +738,12 @@ async fn device_lookup(
 #[derive(Deserialize)]
 struct DeviceDecisionBody {
     user_code: String,
+    #[serde(default)]
+    granted_scopes: Option<Vec<String>>,
     expires_at_ms: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    fresh_auth_proof: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -661,15 +756,52 @@ async fn device_approve(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ApprovedCliBody>, ApiError> {
-    require_owner_session(&s, &headers)?;
+    let session = require_owner_session(&s, &headers)?;
     let req: DeviceDecisionBody = parse(&body)?;
     let now = now_unix_ms();
+    let normalized_code = req.user_code.trim().to_ascii_uppercase();
+    let effective_scopes = match &req.granted_scopes {
+        Some(sc) => sc.clone(),
+        None => {
+            s.auth
+                .db()
+                .with_conn(|c| {
+                    s.broker
+                        .lookup_device_by_user_code(c, &normalized_code, now)
+                })
+                .map_err(map_auth_error)?
+                .ok_or_else(|| ApiError::not_found("device code not found or expired"))?
+                .scopes
+        }
+    };
+    let proof = req
+        .fresh_auth_proof
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| map_auth_error(AuthError::ReauthRequired))?;
+    s.broker
+        .consume_fresh_proof(
+            proof,
+            hash_session(&session),
+            "device",
+            &normalized_code,
+            &effective_scopes,
+            req.expires_at_ms,
+            req.idle_timeout_secs,
+        )
+        .map_err(map_auth_error)?;
+    let policy = foundry_auth::ApprovalPolicy {
+        granted_scopes: Some(effective_scopes),
+        expires_at_ms: req.expires_at_ms,
+        idle_timeout_secs: req.idle_timeout_secs,
+        source_ip: None,
+    };
     let cli_id = s
         .auth
         .db()
         .with_conn(|c| {
             s.broker
-                .approve_device_auth(c, &req.user_code, req.expires_at_ms, now)
+                .approve_device_auth_with_policy(c, &normalized_code, &policy, now)
         })
         .map_err(map_auth_error)?;
     Ok(Json(ApprovedCliBody { cli_id }))
@@ -697,11 +829,16 @@ struct PkceStartBody {
     scopes: Vec<String>,
     #[serde(default)]
     metadata: Option<foundry_auth::ClientMetadata>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PkceStartResp {
     code: String,
+    authorization_uri: String,
 }
 
 async fn pkce_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes) -> Response {
@@ -713,13 +850,35 @@ async fn pkce_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    match s.broker.start_pkce_with_metadata(
-        &req.code_challenge,
-        &req.device_label,
-        &req.scopes,
-        req.metadata.as_ref(),
-    ) {
-        Ok(code) => Json(PkceStartResp { code }).into_response(),
+    let result = match (req.redirect_uri.as_deref(), req.state.as_deref()) {
+        (Some(redir), Some(st)) => s.broker.start_pkce_browser(
+            &req.code_challenge,
+            &req.device_label,
+            &req.scopes,
+            req.metadata.as_ref(),
+            redir,
+            st,
+        ),
+        (Some(_), None) | (None, Some(_)) => Err(AuthError::Config(
+            "redirect_uri and state must both be provided for browser PKCE".into(),
+        )),
+        (None, None) => s.broker.start_pkce_with_metadata(
+            &req.code_challenge,
+            &req.device_label,
+            &req.scopes,
+            req.metadata.as_ref(),
+        ),
+    };
+    match result {
+        Ok(code) => {
+            let base = s.cookies.origin.trim_end_matches('/');
+            let authorization_uri = format!("{base}/auth/authorize?code={code}");
+            Json(PkceStartResp {
+                code,
+                authorization_uri,
+            })
+            .into_response()
+        }
         Err(e) => map_auth_error(e).into_response(),
     }
 }
@@ -795,23 +954,62 @@ async fn clear_cli_meta(
 #[derive(Deserialize)]
 struct PkceApproveBody {
     code: String,
+    #[serde(default)]
+    granted_scopes: Option<Vec<String>>,
     expires_at_ms: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    fresh_auth_proof: Option<String>,
 }
 
 async fn pkce_approve(
     State(s): State<AuthShared>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<ApprovedCliBody>, ApiError> {
-    require_owner_session(&s, &headers)?;
+) -> Result<Json<foundry_auth::ApprovedPkce>, ApiError> {
+    let session = require_owner_session(&s, &headers)?;
     let req: PkceApproveBody = parse(&body)?;
     let now = now_unix_ms();
-    let cli_id = s
+    let effective_scopes = match &req.granted_scopes {
+        Some(sc) => sc.clone(),
+        None => {
+            s.broker
+                .lookup_pkce(&req.code, now)
+                .ok_or_else(|| ApiError::not_found("PKCE authorization code not found or expired"))?
+                .scopes
+        }
+    };
+    let proof = req
+        .fresh_auth_proof
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| map_auth_error(AuthError::ReauthRequired))?;
+    s.broker
+        .consume_fresh_proof(
+            proof,
+            hash_session(&session),
+            "pkce",
+            req.code.trim(),
+            &effective_scopes,
+            req.expires_at_ms,
+            req.idle_timeout_secs,
+        )
+        .map_err(map_auth_error)?;
+    let policy = foundry_auth::ApprovalPolicy {
+        granted_scopes: Some(effective_scopes),
+        expires_at_ms: req.expires_at_ms,
+        idle_timeout_secs: req.idle_timeout_secs,
+        source_ip: None,
+    };
+    let approved = s
         .auth
         .db()
-        .with_conn(|c| s.broker.approve_pkce(c, &req.code, req.expires_at_ms, now))
+        .with_conn(|c| {
+            s.broker
+                .approve_pkce_with_policy(c, &req.code, &policy, now)
+        })
         .map_err(map_auth_error)?;
-    Ok(Json(ApprovedCliBody { cli_id }))
+    Ok(Json(approved))
 }
 
 #[derive(Deserialize)]
@@ -838,11 +1036,9 @@ async fn pkce_exchange(State(s): State<AuthShared>, headers: HeaderMap, body: By
     };
     match s.broker.exchange_pkce(&req.code, &req.code_verifier) {
         Ok((cli_id, token, scopes)) => {
-            if let Err(err) = s
-                .auth
-                .db()
-                .with_conn(|c| foundry_auth::record_credential_source_ip(c, &cli_id, &key))
-            {
+            if let Err(err) = s.auth.db().with_conn(|c| {
+                foundry_auth::record_credential_source_ip(c, &cli_id, &key, now_unix_ms())
+            }) {
                 tracing::warn!(error = %err, "failed to record initial pkce source ip");
             }
             Json(PkceTokenResp {

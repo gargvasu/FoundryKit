@@ -60,9 +60,10 @@ export function App() {
         />
       )}
       {authState === 'authenticated' &&
-        (window.location.pathname === '/auth/device' ||
-        window.location.pathname === '/auth/authorize' ? (
-          <DeviceAuthPage appName="FoundryKit" />
+        (window.location.pathname === '/auth/device' ? (
+          <DeviceAuthPage appName="FoundryKit" mode="device" />
+        ) : window.location.pathname === '/auth/authorize' ? (
+          <DeviceAuthPage appName="FoundryKit" mode="pkce" />
         ) : window.location.pathname === '/auth/success' ? (
           <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col justify-center gap-4 p-6 text-center">
             <h1 className="text-2xl font-bold">Authorization complete</h1>

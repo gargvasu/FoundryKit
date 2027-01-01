@@ -132,7 +132,17 @@ export async function signInWithPasskey(): Promise<AuthState> {
   return res.state
 }
 
-export async function reauthenticateWithPasskey(): Promise<void> {
+export interface FreshAuthBinding {
+  request_kind: 'device' | 'pkce' | 'api_key'
+  request_id: string
+  granted_scopes: string[]
+  expires_at_ms?: number
+  idle_timeout_secs?: number
+}
+
+export async function reauthenticateWithPasskey(
+  binding?: FreshAuthBinding,
+): Promise<string | undefined> {
   ensureSupported()
   const start = await request<StartResponse<RequestOptionsJSON>>(
     'POST',
@@ -150,8 +160,21 @@ export async function reauthenticateWithPasskey(): Promise<void> {
   if (!(cred instanceof PublicKeyCredential)) {
     throw new PasskeyError('cancelled', 'No passkey was selected.')
   }
+  if (binding) {
+    const res = await request<{ fresh_auth_proof: string }>(
+      'POST',
+      '/v1/auth/reauth/finish',
+      {
+        token: start.token,
+        credential: serializeAuthentication(cred),
+        binding,
+      },
+    )
+    return res.fresh_auth_proof
+  }
   await request<undefined>('POST', '/v1/auth/reauth/finish', {
     token: start.token,
     credential: serializeAuthentication(cred),
   })
+  return undefined
 }

@@ -19,7 +19,47 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use webauthn_authenticator_rs::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
-use webauthn_rs::prelude::{CreationChallengeResponse, Url};
+use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
+
+async fn reauth_proof(
+    base: &str,
+    http: &reqwest::Client,
+    cookie: &str,
+    pk: &mut SoftPasskey,
+    binding: Value,
+) -> String {
+    let (st, _, start) = req(
+        base,
+        http,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/start",
+        Some(cookie),
+        Some(base),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let opts: RequestChallengeResponse = serde_json::from_value(start["options"].clone()).unwrap();
+    let assertion = pk
+        .do_authentication(Url::parse(base).unwrap(), opts)
+        .unwrap();
+    let (st, _, fin) = req(
+        base,
+        http,
+        reqwest::Method::POST,
+        "/api/v1/auth/reauth/finish",
+        Some(cookie),
+        Some(base),
+        Some(json!({
+            "token": start["token"],
+            "credential": assertion,
+            "binding": binding,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    fin["fresh_auth_proof"].as_str().unwrap().to_owned()
+}
 
 static N: AtomicU64 = AtomicU64::new(0);
 
@@ -209,8 +249,8 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         assert!(init_js.contains("persistAuthorization: false"));
     }
 
-    // API key create -> rotate -> revoke.
-    let (st, _, key) = req(
+    // API key create without fresh_auth_proof MUST fail closed (403 reauth_required).
+    let (st, _, err) = req(
         &base,
         &http,
         reqwest::Method::POST,
@@ -220,9 +260,48 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         Some(json!({ "label": "Bot", "scopes": ["read"] })),
     )
     .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["code"], "reauth_required");
+
+    // API key create -> revoke with request-bound fresh WebAuthn proof.
+    let key_proof = reauth_proof(
+        &base,
+        &http,
+        &cookie,
+        &mut pk,
+        json!({
+            "request_kind": "api_key",
+            "request_id": "Bot",
+            "granted_scopes": ["read"]
+        }),
+    )
+    .await;
+    let (st, _, key) = req(
+        &base,
+        &http,
+        reqwest::Method::POST,
+        "/api/v1/auth/api-keys",
+        Some(&cookie),
+        Some(&base),
+        Some(json!({ "label": "Bot", "scopes": ["read"], "fresh_auth_proof": key_proof })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let key_id = key["id"].as_str().unwrap();
     assert!(key["token"].as_str().unwrap().starts_with("fk_"));
+
+    // Replaying the same fresh_auth_proof MUST be rejected.
+    let (st, _, _) = req(
+        &base,
+        &http,
+        reqwest::Method::POST,
+        "/api/v1/auth/api-keys",
+        Some(&cookie),
+        Some(&base),
+        Some(json!({ "label": "Bot", "scopes": ["read"], "fresh_auth_proof": key_proof })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 
     let (st, _, _) = req(
         &base,
@@ -243,6 +322,7 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         cli.device_poll(&started.device_code).await.unwrap(),
         DevicePollResponse::AuthorizationPending
     ));
+    // Device approve without fresh_auth_proof MUST fail closed.
     let (st, _, _) = req(
         &base,
         &http,
@@ -251,6 +331,29 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         Some(&cookie),
         Some(&base),
         Some(json!({ "user_code": started.user_code })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let dev_proof = reauth_proof(
+        &base,
+        &http,
+        &cookie,
+        &mut pk,
+        json!({
+            "request_kind": "device",
+            "request_id": started.user_code,
+            "granted_scopes": ["read"]
+        }),
+    )
+    .await;
+    let (st, _, _) = req(
+        &base,
+        &http,
+        reqwest::Method::POST,
+        "/api/v1/auth/device/approve",
+        Some(&cookie),
+        Some(&base),
+        Some(json!({ "user_code": started.user_code, "fresh_auth_proof": dev_proof })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -272,6 +375,18 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         .pkce_start(&challenge, "Laptop", &["read".into()])
         .await
         .unwrap();
+    let pkce_proof = reauth_proof(
+        &base,
+        &http,
+        &cookie,
+        &mut pk,
+        json!({
+            "request_kind": "pkce",
+            "request_id": pkce_code,
+            "granted_scopes": ["read"]
+        }),
+    )
+    .await;
     let (st, _, _) = req(
         &base,
         &http,
@@ -279,7 +394,7 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
         "/api/v1/auth/pkce/approve",
         Some(&cookie),
         Some(&base),
-        Some(json!({ "code": pkce_code })),
+        Some(json!({ "code": pkce_code, "fresh_auth_proof": pkce_proof })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

@@ -161,6 +161,11 @@ impl ClientMetadata {
     }
 }
 
+/// Default absolute lifetime for new interactive CLI/MCP credentials (90 days).
+pub const DEFAULT_CLI_LIFETIME_SECS: u64 = 90 * 86_400;
+/// Default inactivity timeout for new interactive CLI/MCP credentials (30 days).
+pub const DEFAULT_CLI_IDLE_TIMEOUT_SECS: u64 = 30 * 86_400;
+
 /// Public metadata for an authorized CLI installation / credential.
 #[derive(Debug, Clone, Serialize)]
 pub struct CliSummary {
@@ -197,6 +202,8 @@ pub struct CliSummary {
     pub initial_source_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ip_updated_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_metadata_json: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,7 +437,8 @@ const CLI_SELECT_COLS: &str =
     "id, device_label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms,
      installation_id, installation_nickname, credential_nickname, client_app, client_version,
      framework_version, platform, arch, client_type, auth_method,
-     idle_timeout_secs, initial_source_ip, latest_source_ip, network_metadata_json, privacy_mode";
+     idle_timeout_secs, initial_source_ip, latest_source_ip, source_ip_updated_at_ms,
+     network_metadata_json, privacy_mode";
 
 fn map_cli_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSummary> {
     let scopes_json: String = r.get(2)?;
@@ -456,8 +464,9 @@ fn map_cli_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSummary> {
         idle_timeout_secs: r.get::<_, Option<i64>>(17)?.map(u64_ms),
         initial_source_ip: r.get(18)?,
         latest_source_ip: r.get(19)?,
-        network_metadata_json: r.get(20)?,
-        privacy_mode: r.get(21)?,
+        source_ip_updated_at_ms: r.get::<_, Option<i64>>(20)?.map(u64_ms),
+        network_metadata_json: r.get(21)?,
+        privacy_mode: r.get(22)?,
     })
 }
 
@@ -522,7 +531,8 @@ pub fn clear_cli_metadata(conn: &Connection, id: &str, now_ms: u64) -> Result<()
     )
 }
 
-/// Records server-observed source IP for a CLI credential (sets initial IP once, updates latest on change).
+/// Records server-observed source IP for a CLI credential (sets initial IP once, updates latest
+/// on meaningful change or coalesced every 60 seconds).
 ///
 /// # Errors
 /// [`AuthError::Store`].
@@ -530,6 +540,7 @@ pub fn record_credential_source_ip(
     conn: &Connection,
     id: &str,
     source_ip: &str,
+    now_ms: u64,
 ) -> Result<(), AuthError> {
     let ip: String = source_ip
         .trim()
@@ -543,9 +554,15 @@ pub fn record_credential_source_ip(
     conn.execute(
         "UPDATE cli_installations
          SET initial_source_ip = COALESCE(initial_source_ip, ?1),
-             latest_source_ip = ?1
-         WHERE id = ?2 AND (latest_source_ip IS NULL OR latest_source_ip != ?1)",
-        params![ip, id],
+             latest_source_ip = ?1,
+             source_ip_updated_at_ms = ?3
+         WHERE id = ?2
+           AND revoked_at_ms IS NULL
+           AND (latest_source_ip IS NULL
+                OR latest_source_ip != ?1
+                OR source_ip_updated_at_ms IS NULL
+                OR (?3 - source_ip_updated_at_ms) >= 60000)",
+        params![ip, id, i64_ms(now_ms)],
     )
     .map_err(|e| AuthError::Store(format!("cli source ip update: {e}")))?;
     Ok(())
@@ -916,6 +933,39 @@ fn prepare_server_metadata(meta: Option<&ClientMetadata>, auth_method: &str) -> 
     m
 }
 
+/// Result returned after owner approval of a browser PKCE request.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovedPkce {
+    pub cli_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+fn resolve_reduced_scopes(
+    requested: &[String],
+    override_granted: Option<&[String]>,
+) -> Result<Vec<String>, AuthError> {
+    let Some(granted) = override_granted else {
+        return Ok(requested.to_vec());
+    };
+    let normalized = normalize_scopes(granted);
+    if normalized.is_empty() && !requested.is_empty() {
+        return Err(AuthError::Config(
+            "granted scopes cannot be empty when scopes were requested".into(),
+        ));
+    }
+    for s in &normalized {
+        if !requested.contains(s) {
+            return Err(AuthError::Config(format!(
+                "cannot grant unrequested scope: {s}"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
 impl EphemeralAuthBroker {
     #[must_use]
     pub fn new() -> Self {
@@ -1040,6 +1090,31 @@ impl EphemeralAuthBroker {
         expires_at_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<String, AuthError> {
+        self.approve_device_auth_with_policy(
+            conn,
+            user_code,
+            &ApprovalPolicy {
+                granted_scopes: None,
+                expires_at_ms,
+                idle_timeout_secs: None,
+                source_ip: None,
+            },
+            now_ms,
+        )
+    }
+
+    /// Owner approves a pending device authorization code applying validated scope reduction,
+    /// absolute expiration, inactivity timeout, and optional source IP atomically.
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`], [`AuthError::Config`], or [`AuthError::Store`].
+    pub fn approve_device_auth_with_policy(
+        &self,
+        conn: &Connection,
+        user_code: &str,
+        policy: &ApprovalPolicy,
+        now_ms: u64,
+    ) -> Result<String, AuthError> {
         let u_hash = setup::hash_code(user_code);
         struct ReqRow {
             device_hash: Vec<u8>,
@@ -1066,6 +1141,11 @@ impl EphemeralAuthBroker {
         let Some(req) = row else {
             return Err(AuthError::NotFound);
         };
+        let requested_scopes: Vec<String> =
+            serde_json::from_str(&req.scopes_json).unwrap_or_default();
+        let scopes = resolve_reduced_scopes(&requested_scopes, policy.granted_scopes.as_deref())?;
+        let final_scopes_json = serde_json::to_string(&scopes).map_err(|_| AuthError::Internal)?;
+
         let parsed_meta = req
             .metadata_json
             .as_deref()
@@ -1076,21 +1156,32 @@ impl EphemeralAuthBroker {
         let cli_id = format!("cli_{id_hex}");
         let token = generate_prefixed_token("fc", &id_hex)?;
         let token_hash = sha256(&token);
-        let scopes: Vec<String> = serde_json::from_str(&req.scopes_json).unwrap_or_default();
+
+        let updated = conn
+            .execute(
+                "UPDATE device_auth_requests SET status = 'approved', cli_id = ?1
+                 WHERE user_code_hash = ?2 AND status = 'pending' AND expires_at_ms > ?3",
+                params![cli_id, u_hash.as_slice(), i64_ms(now_ms)],
+            )
+            .map_err(|e| AuthError::Store(format!("device mark approved: {e}")))?;
+        if updated == 0 {
+            return Err(AuthError::NotFound);
+        }
 
         conn.execute(
             "INSERT INTO cli_installations (
                 id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms,
                 installation_id, installation_nickname, credential_nickname, client_app,
-                client_version, framework_version, platform, arch, client_type, auth_method
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                client_version, framework_version, platform, arch, client_type, auth_method,
+                idle_timeout_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 cli_id,
                 req.device_label,
                 token_hash.as_slice(),
-                req.scopes_json,
+                final_scopes_json,
                 i64_ms(now_ms),
-                expires_at_ms.map(i64_ms),
+                policy.expires_at_ms.map(i64_ms),
                 meta.installation_id,
                 meta.installation_nickname,
                 meta.credential_nickname,
@@ -1101,14 +1192,10 @@ impl EphemeralAuthBroker {
                 meta.arch,
                 meta.client_type.map(ClientType::as_str),
                 meta.auth_method,
+                policy.idle_timeout_secs.map(i64_ms),
             ],
         )
         .map_err(|e| AuthError::Store(format!("cli insert: {e}")))?;
-        conn.execute(
-            "UPDATE device_auth_requests SET status = 'approved', cli_id = ?1 WHERE user_code_hash = ?2",
-            params![cli_id, u_hash.as_slice()],
-        )
-        .map_err(|e| AuthError::Store(format!("device mark approved: {e}")))?;
         audit::record(
             conn,
             &NewAuditEvent {
@@ -1119,7 +1206,7 @@ impl EphemeralAuthBroker {
                 target: Some(&cli_id),
                 outcome: "ok",
                 request_id: None,
-                detail_json: Some(&req.scopes_json),
+                detail_json: Some(&final_scopes_json),
             },
         )?;
 
@@ -1483,40 +1570,64 @@ impl EphemeralAuthBroker {
         expires_at_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<String, AuthError> {
+        self.approve_pkce_with_policy(
+            conn,
+            code,
+            &ApprovalPolicy {
+                granted_scopes: None,
+                expires_at_ms,
+                idle_timeout_secs: None,
+                source_ip: None,
+            },
+            now_ms,
+        )
+        .map(|a| a.cli_id)
+    }
+
+    /// Approves a pending PKCE code applying validated scope reduction, lifetime/idle policy,
+    /// and stamping `approved_at` (enforcing 60s authorization code TTL on exchange).
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`], [`AuthError::Config`], or [`AuthError::Store`].
+    pub fn approve_pkce_with_policy(
+        &self,
+        conn: &Connection,
+        code: &str,
+        policy: &ApprovalPolicy,
+        now_ms: u64,
+    ) -> Result<ApprovedPkce, AuthError> {
         let mut map = self
             .pkce_requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(PkceEntry {
-            device_label,
-            scopes,
-            metadata,
-            issued,
-            ..
-        }) = map.get_mut(code)
-        else {
+        let Some(entry) = map.get_mut(code) else {
             return Err(AuthError::NotFound);
         };
-        let meta = prepare_server_metadata(metadata.as_ref(), "pkce");
+        if entry.denied || entry.issued.is_some() {
+            return Err(AuthError::NotFound);
+        }
+        let scopes = resolve_reduced_scopes(&entry.scopes, policy.granted_scopes.as_deref())?;
+        let meta = prepare_server_metadata(entry.metadata.as_ref(), "pkce");
         let id_hex = random::token::<8>()?;
         let cli_id = format!("cli_{id_hex}");
         let token = generate_prefixed_token("fc", &id_hex)?;
         let token_hash = sha256(&token);
-        let scopes_json = serde_json::to_string(scopes).map_err(|_| AuthError::Internal)?;
+        let scopes_json = serde_json::to_string(&scopes).map_err(|_| AuthError::Internal)?;
 
         conn.execute(
             "INSERT INTO cli_installations (
                 id, device_label, token_hash, scopes_json, created_at_ms, expires_at_ms,
                 installation_id, installation_nickname, credential_nickname, client_app,
-                client_version, framework_version, platform, arch, client_type, auth_method
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                client_version, framework_version, platform, arch, client_type, auth_method,
+                idle_timeout_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 cli_id,
-                device_label.as_str(),
+                entry.device_label.as_str(),
                 token_hash.as_slice(),
                 scopes_json,
                 i64_ms(now_ms),
-                expires_at_ms.map(i64_ms),
+                policy.expires_at_ms.map(i64_ms),
                 meta.installation_id,
                 meta.installation_nickname,
                 meta.credential_nickname,
@@ -1527,11 +1638,30 @@ impl EphemeralAuthBroker {
                 meta.arch,
                 meta.client_type.map(ClientType::as_str),
                 meta.auth_method,
+                policy.idle_timeout_secs.map(i64_ms),
             ],
         )
         .map_err(|e| AuthError::Store(format!("pkce cli insert: {e}")))?;
-        *issued = Some((cli_id.clone(), token, scopes.clone()));
-        Ok(cli_id)
+        audit::record(
+            conn,
+            &NewAuditEvent {
+                ts_ms: now_ms,
+                actor_kind: ActorKind::Browser,
+                actor_id: Some("owner"),
+                action: "cli.authorize_pkce",
+                target: Some(&cli_id),
+                outcome: "ok",
+                request_id: None,
+                detail_json: Some(&scopes_json),
+            },
+        )?;
+        entry.approved_at = Some(Instant::now());
+        entry.issued = Some((cli_id.clone(), token, scopes));
+        Ok(ApprovedPkce {
+            cli_id,
+            redirect_uri: entry.redirect_uri.clone(),
+            state: entry.state.clone(),
+        })
     }
 
     /// Exchanges a PKCE authorization code with S256 `code_verifier` (single-use, 60s TTL after approval).
@@ -1759,11 +1889,12 @@ mod tests {
             assert!(verify_bearer_token(c, &token, last_active + 60_000)?.is_none());
 
             // Source IP initial/latest observation.
-            record_credential_source_ip(c, &cli_id, "10.0.0.1")?;
-            record_credential_source_ip(c, &cli_id, "10.0.0.2")?;
+            record_credential_source_ip(c, &cli_id, "10.0.0.1", last_active)?;
+            record_credential_source_ip(c, &cli_id, "10.0.0.2", last_active + 1000)?;
             let summary = get_cli_installation(c, &cli_id)?;
             assert_eq!(summary.initial_source_ip.as_deref(), Some("10.0.0.1"));
             assert_eq!(summary.latest_source_ip.as_deref(), Some("10.0.0.2"));
+            assert_eq!(summary.source_ip_updated_at_ms, Some(last_active + 1000));
 
             // Clear metadata removes identifying fields while leaving scopes untouched.
             clear_cli_metadata(c, &cli_id, last_active + 61_000)?;
@@ -1775,6 +1906,103 @@ mod tests {
             // Revoke all CLI credentials.
             assert_eq!(revoke_all_cli_credentials(c, last_active + 62_000)?, 1);
             assert!(get_cli_installation(c, &cli_id)?.revoked_at_ms.is_some());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn multiple_credentials_per_installation_are_isolated() {
+        let db = SharedDb::in_memory().unwrap();
+        let broker = EphemeralAuthBroker::new();
+        let t0 = 1_700_000_000_000u64;
+        let meta = ClientMetadata {
+            installation_id: Some("inst-shared-123".into()),
+            installation_nickname: Some("Mac Mini".into()),
+            credential_nickname: Some("Full CLI".into()),
+            ..ClientMetadata::default()
+        };
+        db.with_conn(|c| {
+            // Credential A: full scopes, 30s idle timeout.
+            let sa = broker.start_device_auth_with_metadata(
+                c,
+                "Full CLI",
+                &["tasks:read".into(), "tasks:write".into()],
+                Some(&meta),
+                t0,
+            )?;
+            let id_a = broker.approve_device_auth_with_policy(
+                c,
+                &sa.user_code,
+                &ApprovalPolicy {
+                    granted_scopes: Some(vec!["tasks:read".into(), "tasks:write".into()]),
+                    expires_at_ms: Some(t0 + 86_400_000),
+                    idle_timeout_secs: Some(30),
+                    source_ip: None,
+                },
+                t0,
+            )?;
+            let DevicePollResult::Approved { token: tok_a, .. } =
+                broker.poll_device_auth(c, &sa.device_code, t0 + 1)?
+            else {
+                panic!("expected approved A");
+            };
+
+            // Credential B: reduced scope (`tasks:read` only), 30s idle timeout, same installation_id.
+            let sb = broker.start_device_auth_with_metadata(
+                c,
+                "Read Only MCP",
+                &["tasks:read".into(), "tasks:write".into()],
+                Some(&meta),
+                t0,
+            )?;
+            // Escalation attempt MUST fail.
+            assert!(
+                broker
+                    .approve_device_auth_with_policy(
+                        c,
+                        &sb.user_code,
+                        &ApprovalPolicy {
+                            granted_scopes: Some(vec!["settings:write".into()]),
+                            ..ApprovalPolicy::default()
+                        },
+                        t0,
+                    )
+                    .is_err()
+            );
+            let id_b = broker.approve_device_auth_with_policy(
+                c,
+                &sb.user_code,
+                &ApprovalPolicy {
+                    granted_scopes: Some(vec!["tasks:read".into()]),
+                    expires_at_ms: Some(t0 + 3_600_000),
+                    idle_timeout_secs: Some(30),
+                    source_ip: None,
+                },
+                t0,
+            )?;
+            let DevicePollResult::Approved {
+                token: tok_b,
+                scopes: scopes_b,
+                ..
+            } = broker.poll_device_auth(c, &sb.device_code, t0 + 2)?
+            else {
+                panic!("expected approved B");
+            };
+            assert_eq!(scopes_b, vec!["tasks:read"]);
+
+            // Activity on A at t0+20s keeps A alive past t0+35s, but MUST NOT keep B alive!
+            assert!(verify_bearer_token(c, &tok_a, t0 + 20_000)?.is_some());
+            assert!(verify_bearer_token(c, &tok_a, t0 + 35_000)?.is_some());
+            assert!(verify_bearer_token(c, &tok_b, t0 + 35_000)?.is_none());
+
+            // Clear metadata on A does not change B.
+            clear_cli_metadata(c, &id_a, t0 + 36_000)?;
+            assert_eq!(
+                get_cli_installation(c, &id_a)?.privacy_mode.as_deref(),
+                Some("private")
+            );
+            assert!(get_cli_installation(c, &id_b)?.privacy_mode.is_none());
             Ok(())
         })
         .unwrap();

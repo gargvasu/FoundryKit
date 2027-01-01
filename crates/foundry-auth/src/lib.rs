@@ -41,9 +41,10 @@ pub use store::{
     emergency_reset, regenerate_initial_setup_code, revoke_all_tokens_after_restore,
 };
 pub use tokens::{
-    ApiKeySummary, ApprovalPolicy, CliSummary, ClientMetadata, ClientType, CredentialKind,
-    DeviceAuthStarted, DevicePollResult, EphemeralAuthBroker, FreshAuthProof, IssuedApiKey,
-    PendingDeviceInfo, VerifiedCredential, attach_cli_metadata, clear_cli_metadata, create_api_key,
+    ApiKeySummary, ApprovalPolicy, ApprovedPkce, CliSummary, ClientMetadata, ClientType,
+    CredentialKind, DEFAULT_CLI_IDLE_TIMEOUT_SECS, DEFAULT_CLI_LIFETIME_SECS, DeviceAuthStarted,
+    DevicePollResult, EphemeralAuthBroker, FreshAuthProof, IssuedApiKey, PendingDeviceInfo,
+    VerifiedCredential, attach_cli_metadata, clear_cli_metadata, create_api_key,
     get_cli_installation, is_loopback_redirect_uri, list_api_keys, list_cli_installations,
     pkce_s256_challenge, record_credential_source_ip, rename_cli_installation,
     revoke_all_cli_credentials, revoke_api_key, revoke_cli_installation,
