@@ -1,0 +1,30 @@
+# FoundryKit Implementation Plan
+
+Approved roadmap (M0–M10). DayPlan is a mandatory real production consumer in M9 — FoundryKit v0.1 is not complete solely because the generated reference app works.
+
+## Milestones
+
+| Milestone | Scope | Key Outputs | Status |
+|---|---|---|---|
+| **M0** | DayPlan audit (`94deebb`), reuse matrix, architecture, ADRs | Phase 0 docs | Complete |
+| **M1** | Core workspace (`1.100.0`), strict lints, `foundry-server` skeleton, `web-template` shell, secret & privacy scanner, `Makefile` | Single binary serving embedded SPA; `make check` green | In Progress |
+| **M2** | `rusqlite` bundled DB worker (WAL, FK, checksummed migrations, Online Backup API), `foundry-auth` extraction (passkeys, Apple `form_post`, labels/revocation, persistent hash-only sessions), `foundry-admin` (`auth emergency-reset`) | Full auth lifecycle + emergency reset tests | Pending |
+| **M3** | `foundry-storage` extraction (`byos-storage`, optional features), NFS mount check helper, `pending_object_ops` SQLite staging & recovery | Contract, failure-injection, circuit breaker & staging tests | Pending |
+| **M4** | `utoipa` + optional `utoipa-swagger-ui` (vendored, auth-protected, CSP-safe), `/api/v1/*`, request IDs, bounded in-memory rate limits (429 + `Retry-After`), scoped API keys, `foundry-client` + usable CLI binary (PKCE + RFC 8628 `--headless`, keyring + Linux fallback) | API key, CLI auth, rate-limit & OpenAPI tests | Pending |
+| **M5** | `age`-encrypted Git backup & restore scripts (cron-ready, flock, online snapshot, integrity check, compress, encrypt, push, remote verify, post-restore cred revocation), secrets conventions | Synthetic round-trip backup/restore verification | Pending |
+| **M6** | Reusable frontend admin/settings screens (setup, login, passkeys, Apple link, sessions, CLI installs, API keys, storage/backup health, audit log, version), Safari 15.8 & PWA hardening | Vitest coverage + CSS fallback audit | Pending |
+| **M7** | App generator (`templates/app-minimal` + `foundry new` workflow), multi-stage ARM64/AMD64 distroless Dockerfile, parameterized Compose/Caddy/deploy scripts, independent `apps/reference-app` | Independently generated app builds & runs without DayPlan | Pending |
+| **M8** | Security review, isolated Linux ARM64 (+ applicable AMD64) integration validation, real performance measurements (RSS, CPU, startup, latency, image size) | Benchmark report, `THIRD_PARTY_NOTICES.md` | Pending |
+| **M9** | DayPlan migration to FoundryKit (requires separate explicit approval before touching DayPlan or production data) | Staging equivalence, migration, rollback & cutover | Pending (gated) |
+| **M10** | Production stabilization and FoundryKit v0.1 release | Release authorization & tag | Pending (gated) |
+
+## Verification Strategy
+
+- Iterate with targeted tests; at each milestone boundary run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, frontend `typecheck`/`lint`/`test`, and `scripts/secrets-check.sh`.
+- Physical-device iPhone (iOS 15.8 / modern) standalone PWA checks are reported separately from automated/virtual-authenticator tests.
+
+## Milestone Ledger
+
+| Milestone | Commit | Summary | Validation |
+|---|---|---|---|
+| **M0** | `eee503f` (init) | Verified DayPlan `94deebb`, initialized public repo with `PolyForm-Noncommercial-1.0.0`, local AI excludes, and approved ADRs | Docs privacy-checked |

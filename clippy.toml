@@ -1,0 +1,4 @@
+# Extracted/adapted from DayPlan (94deebbcaaaf79d67d512f35be256eb49cdb6151)
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
