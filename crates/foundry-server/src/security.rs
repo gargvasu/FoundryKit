@@ -245,22 +245,89 @@ pub async fn require_owner_session(
     next.run(request).await
 }
 
-/// Accepts either an authenticated owner browser session cookie OR a scoped Bearer API key / CLI token.
-/// Applies bounded per-credential rate limiting and injects verified actor info into extensions.
-pub async fn require_session_or_bearer(
-    State(shared): State<AuthShared>,
+/// Explicit, fail-closed authorization policy applied to protected route groups.
+#[derive(Debug, Clone)]
+pub enum AuthPolicy {
+    /// Only an authenticated owner browser session cookie is permitted.
+    OwnerOnly,
+    /// Either an owner browser session cookie OR a scoped Bearer credential holding ALL listed scopes.
+    SessionOrBearer { required_scopes: Vec<String> },
+}
+
+impl AuthPolicy {
+    #[must_use]
+    pub fn owner_only() -> Self {
+        Self::OwnerOnly
+    }
+
+    #[must_use]
+    pub fn require_scopes(scopes: &[&str]) -> Self {
+        Self::SessionOrBearer {
+            required_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+}
+
+fn has_bearer_header(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("Bearer "))
+}
+
+/// Rejects ambiguous requests carrying both `Cookie` and `Authorization: Bearer ...` across
+/// all HTTP methods (including GET/HEAD), then enforces [`AuthPolicy`] fail-closed.
+pub async fn require_policy(
+    State((shared, policy)): State<(AuthShared, AuthPolicy)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let rate_key = if let Some(cred) = shared.verify_bearer(request.headers()) {
-        let key = format!("cred:{}", cred.id);
-        request.extensions_mut().insert(cred);
-        key
-    } else if let Some(session) = shared.verify_session(request.headers()) {
-        format!("sess:{}", &session[..session.len().min(12)])
-    } else {
-        return ApiError::unauthorized().into_response();
+    let headers = request.headers();
+    let has_bearer = has_bearer_header(headers);
+    let has_cookie = headers.contains_key(header::COOKIE);
+    if has_bearer && has_cookie {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ambiguous_auth",
+            "send either Cookie or Authorization: Bearer, not both",
+        )
+        .into_response();
+    }
+
+    let rate_key = match policy {
+        AuthPolicy::OwnerOnly => {
+            if has_bearer || shared.verify_session(headers).is_none() {
+                return ApiError::unauthorized().into_response();
+            }
+            let Some(session) = shared.verify_session(headers) else {
+                return ApiError::unauthorized().into_response();
+            };
+            format!("sess:{}", &session[..session.len().min(12)])
+        }
+        AuthPolicy::SessionOrBearer { required_scopes } => {
+            if has_bearer {
+                let Some(cred) = shared.verify_bearer(headers) else {
+                    return ApiError::invalid_credential().into_response();
+                };
+                let missing: Vec<String> = required_scopes
+                    .iter()
+                    .filter(|req| !cred.has_scope(req))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    return ApiError::insufficient_scope(&missing).into_response();
+                }
+                let key = format!("cred:{}", cred.id);
+                request.extensions_mut().insert(cred);
+                key
+            } else if let Some(session) = shared.verify_session(headers) {
+                format!("sess:{}", &session[..session.len().min(12)])
+            } else {
+                return ApiError::unauthorized().into_response();
+            }
+        }
     };
+
     if let Err(retry_secs) = shared.api_limiter.check(&rate_key, Instant::now()) {
         let mut resp = ApiError::too_many_requests("API rate limit exceeded").into_response();
         if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
@@ -269,6 +336,26 @@ pub async fn require_session_or_bearer(
         return resp;
     }
     next.run(request).await
+}
+
+/// Accepts either an authenticated owner browser session cookie OR a scoped Bearer API key / CLI token.
+/// Rejects ambiguous mixed `Cookie` + `Authorization: Bearer` across all HTTP methods.
+pub async fn require_session_or_bearer(
+    State(shared): State<AuthShared>,
+    request: Request,
+    next: Next,
+) -> Response {
+    require_policy(
+        State((
+            shared,
+            AuthPolicy::SessionOrBearer {
+                required_scopes: Vec::new(),
+            },
+        )),
+        request,
+        next,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -70,7 +70,89 @@ pub struct IssuedApiKey {
     pub expires_at_ms: Option<u64>,
 }
 
-/// Public metadata for an authorized CLI installation.
+/// Untrusted descriptive client classification (never used as an authorization factor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientType {
+    InteractiveCli,
+    Automation,
+    LocalMcp,
+    Other,
+}
+
+impl ClientType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractiveCli => "interactive_cli",
+            Self::Automation => "automation",
+            Self::LocalMcp => "local_mcp",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "interactive_cli" => Self::InteractiveCli,
+            "automation" => Self::Automation,
+            "local_mcp" => Self::LocalMcp,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Optional untrusted metadata describing a CLI installation and credential.
+/// Never contains hardware serials, MAC addresses, hostnames, or usernames.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientMetadata {
+    pub installation_id: Option<String>,
+    pub installation_nickname: Option<String>,
+    pub credential_nickname: Option<String>,
+    pub client_app: Option<String>,
+    pub client_version: Option<String>,
+    pub framework_version: Option<String>,
+    pub platform: Option<String>,
+    pub arch: Option<String>,
+    pub client_type: Option<ClientType>,
+    pub auth_method: Option<String>,
+}
+
+fn clean_opt(val: Option<&str>, max_len: usize) -> Option<String> {
+    let raw = val?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+impl ClientMetadata {
+    /// Strips control characters and enforces strict length bounds on all descriptive fields.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let installation_id = clean_opt(self.installation_id.as_deref(), 64).filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        Self {
+            installation_id,
+            installation_nickname: clean_opt(self.installation_nickname.as_deref(), 80),
+            credential_nickname: clean_opt(self.credential_nickname.as_deref(), 80),
+            client_app: clean_opt(self.client_app.as_deref(), 64),
+            client_version: clean_opt(self.client_version.as_deref(), 32),
+            framework_version: clean_opt(self.framework_version.as_deref(), 32),
+            platform: clean_opt(self.platform.as_deref(), 32),
+            arch: clean_opt(self.arch.as_deref(), 32),
+            client_type: self.client_type,
+            auth_method: clean_opt(self.auth_method.as_deref(), 32),
+        }
+    }
+}
+
+/// Public metadata for an authorized CLI installation / credential.
 #[derive(Debug, Clone, Serialize)]
 pub struct CliSummary {
     pub id: String,
@@ -80,6 +162,26 @@ pub struct CliSummary {
     pub last_used_at_ms: Option<u64>,
     pub expires_at_ms: Option<u64>,
     pub revoked_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_nickname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_nickname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framework_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<ClientType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
 }
 
 /// RFC 8628 device authorization start response.
@@ -302,36 +404,181 @@ pub fn revoke_api_key(conn: &Connection, id: &str, now_ms: u64) -> Result<(), Au
     )
 }
 
-/// Lists all CLI installations.
+const CLI_SELECT_COLS: &str =
+    "id, device_label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms,
+     installation_id, installation_nickname, credential_nickname, client_app, client_version,
+     framework_version, platform, arch, client_type, auth_method";
+
+fn map_cli_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSummary> {
+    let scopes_json: String = r.get(2)?;
+    let client_type_s: Option<String> = r.get(15)?;
+    Ok(CliSummary {
+        id: r.get(0)?,
+        device_label: r.get(1)?,
+        scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
+        created_at_ms: u64_ms(r.get(3)?),
+        last_used_at_ms: r.get::<_, Option<i64>>(4)?.map(u64_ms),
+        expires_at_ms: r.get::<_, Option<i64>>(5)?.map(u64_ms),
+        revoked_at_ms: r.get::<_, Option<i64>>(6)?.map(u64_ms),
+        installation_id: r.get(7)?,
+        installation_nickname: r.get(8)?,
+        credential_nickname: r.get(9)?,
+        client_app: r.get(10)?,
+        client_version: r.get(11)?,
+        framework_version: r.get(12)?,
+        platform: r.get(13)?,
+        arch: r.get(14)?,
+        client_type: client_type_s.as_deref().map(ClientType::from_db),
+        auth_method: r.get(16)?,
+    })
+}
+
+/// Lists all CLI installations (preserving legacy rows without metadata).
 ///
 /// # Errors
 /// [`AuthError::Store`].
 pub fn list_cli_installations(conn: &Connection) -> Result<Vec<CliSummary>, AuthError> {
+    let sql =
+        format!("SELECT {CLI_SELECT_COLS} FROM cli_installations ORDER BY created_at_ms DESC");
     let mut stmt = conn
-        .prepare(
-            "SELECT id, device_label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
-             FROM cli_installations ORDER BY created_at_ms DESC",
-        )
+        .prepare(&sql)
         .map_err(|e| AuthError::Store(format!("cli list prepare: {e}")))?;
     let rows = stmt
-        .query_map([], |r| {
-            let scopes_json: String = r.get(2)?;
-            Ok(CliSummary {
-                id: r.get(0)?,
-                device_label: r.get(1)?,
-                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
-                created_at_ms: u64_ms(r.get(3)?),
-                last_used_at_ms: r.get::<_, Option<i64>>(4)?.map(u64_ms),
-                expires_at_ms: r.get::<_, Option<i64>>(5)?.map(u64_ms),
-                revoked_at_ms: r.get::<_, Option<i64>>(6)?.map(u64_ms),
-            })
-        })
+        .query_map([], map_cli_row)
         .map_err(|e| AuthError::Store(format!("cli list query: {e}")))?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| AuthError::Store(format!("cli list row: {e}")))?);
     }
     Ok(out)
+}
+
+/// Fetches a single CLI credential by ID.
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn get_cli_installation(conn: &Connection, id: &str) -> Result<CliSummary, AuthError> {
+    let sql = format!("SELECT {CLI_SELECT_COLS} FROM cli_installations WHERE id = ?1");
+    conn.query_row(&sql, params![id], map_cli_row)
+        .optional()
+        .map_err(|e| AuthError::Store(format!("cli get: {e}")))?
+        .ok_or(AuthError::NotFound)
+}
+
+/// Updates sanitized installation and/or credential nicknames for a CLI credential.
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn rename_cli_installation(
+    conn: &Connection,
+    id: &str,
+    installation_nickname: Option<&str>,
+    credential_nickname: Option<&str>,
+    now_ms: u64,
+) -> Result<CliSummary, AuthError> {
+    let inst_nick = clean_opt(installation_nickname, 80);
+    let cred_nick = clean_opt(credential_nickname, 80);
+    let changed = conn
+        .execute(
+            "UPDATE cli_installations
+             SET installation_nickname = COALESCE(?1, installation_nickname),
+                 credential_nickname = COALESCE(?2, credential_nickname)
+             WHERE id = ?3 AND revoked_at_ms IS NULL",
+            params![inst_nick, cred_nick, id],
+        )
+        .map_err(|e| AuthError::Store(format!("cli rename: {e}")))?;
+    if changed == 0 {
+        return Err(AuthError::NotFound);
+    }
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "cli.rename",
+            target: Some(id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )?;
+    get_cli_installation(conn, id)
+}
+
+/// Updates metadata fields for a CLI credential (used when associating metadata during issuance).
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn attach_cli_metadata(
+    conn: &Connection,
+    id: &str,
+    meta: &ClientMetadata,
+) -> Result<(), AuthError> {
+    let m = meta.sanitized();
+    conn.execute(
+        "UPDATE cli_installations
+         SET installation_id = COALESCE(?1, installation_id),
+             installation_nickname = COALESCE(?2, installation_nickname),
+             credential_nickname = COALESCE(?3, credential_nickname),
+             client_app = COALESCE(?4, client_app),
+             client_version = COALESCE(?5, client_version),
+             framework_version = COALESCE(?6, framework_version),
+             platform = COALESCE(?7, platform),
+             arch = COALESCE(?8, arch),
+             client_type = COALESCE(?9, client_type),
+             auth_method = COALESCE(?10, auth_method)
+         WHERE id = ?11",
+        params![
+            m.installation_id,
+            m.installation_nickname,
+            m.credential_nickname,
+            m.client_app,
+            m.client_version,
+            m.framework_version,
+            m.platform,
+            m.arch,
+            m.client_type.map(ClientType::as_str),
+            m.auth_method,
+            id,
+        ],
+    )
+    .map_err(|e| AuthError::Store(format!("cli attach metadata: {e}")))?;
+    Ok(())
+}
+
+/// Revokes all active credentials belonging to a given random `installation_id`.
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn revoke_installation_credentials(
+    conn: &Connection,
+    installation_id: &str,
+    now_ms: u64,
+) -> Result<usize, AuthError> {
+    let changed = conn
+        .execute(
+            "UPDATE cli_installations SET revoked_at_ms = ?1
+             WHERE installation_id = ?2 AND revoked_at_ms IS NULL",
+            params![i64_ms(now_ms), installation_id],
+        )
+        .map_err(|e| AuthError::Store(format!("cli installation revoke: {e}")))?;
+    if changed > 0 {
+        audit::record(
+            conn,
+            &NewAuditEvent {
+                ts_ms: now_ms,
+                actor_kind: ActorKind::Browser,
+                actor_id: Some("owner"),
+                action: "cli.installation.revoke",
+                target: Some(installation_id),
+                outcome: "ok",
+                request_id: None,
+                detail_json: None,
+            },
+        )?;
+    }
+    Ok(changed)
 }
 
 /// Revokes a CLI installation.

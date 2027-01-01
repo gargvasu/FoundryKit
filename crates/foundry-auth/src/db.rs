@@ -26,10 +26,11 @@ pub struct Migration {
 }
 
 /// Core FoundryKit authentication, session, credential, recovery, and audit schema.
-pub const AUTH_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "foundry_auth_init",
-    sql: r#"
+pub const AUTH_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "foundry_auth_init",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS owner_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     user_id TEXT NOT NULL,
@@ -127,7 +128,25 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts_ms DESC);
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "cli_installation_metadata",
+        sql: r#"
+ALTER TABLE cli_installations ADD COLUMN installation_id TEXT;
+ALTER TABLE cli_installations ADD COLUMN installation_nickname TEXT;
+ALTER TABLE cli_installations ADD COLUMN credential_nickname TEXT;
+ALTER TABLE cli_installations ADD COLUMN client_app TEXT;
+ALTER TABLE cli_installations ADD COLUMN client_version TEXT;
+ALTER TABLE cli_installations ADD COLUMN framework_version TEXT;
+ALTER TABLE cli_installations ADD COLUMN platform TEXT;
+ALTER TABLE cli_installations ADD COLUMN arch TEXT;
+ALTER TABLE cli_installations ADD COLUMN client_type TEXT;
+ALTER TABLE cli_installations ADD COLUMN auth_method TEXT;
+CREATE INDEX IF NOT EXISTS idx_cli_installation_id ON cli_installations(installation_id);
+"#,
+    },
+];
 
 /// Durability mode for WAL SQLite connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

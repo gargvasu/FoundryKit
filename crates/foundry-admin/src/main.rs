@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use foundry_auth::{
-    SharedDb, SyncMode, emergency_reset, now_unix_ms, revoke_all_tokens_after_restore,
+    SharedDb, SyncMode, emergency_reset, now_unix_ms, regenerate_initial_setup_code,
+    revoke_all_tokens_after_restore,
 };
 
 fn main() -> ExitCode {
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
 
     let result = match (area, action) {
         ("auth", "emergency-reset") => cmd_emergency_reset(&db_path),
+        ("auth", "regenerate-setup-code") => cmd_regenerate_setup_code(&db_path),
         ("auth", "post-restore-revoke") => cmd_post_restore_revoke(&db_path),
         ("db", "verify") => cmd_verify(&db_path),
         ("db", "backup") => {
@@ -58,6 +60,7 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          \tsudo foundry-admin <app.db> auth emergency-reset\n\
+         \tsudo foundry-admin <app.db> auth regenerate-setup-code\n\
          \tsudo foundry-admin <app.db> auth post-restore-revoke\n\
          \tfoundry-admin <app.db> db backup <snapshot.db>\n\
          \tfoundry-admin <app.db> db verify"
@@ -127,6 +130,25 @@ fn cmd_emergency_reset(db_path: &Path) -> Result<(), String> {
         outcome.api_keys_revoked,
         outcome.cli_revoked,
         outcome.recovery_code
+    );
+    Ok(())
+}
+
+fn cmd_regenerate_setup_code(db_path: &Path) -> Result<(), String> {
+    ensure_root()?;
+    if !db_path.is_file() {
+        return Err(format!("database file not found: {}", db_path.display()));
+    }
+    let db = SharedDb::open(db_path, SyncMode::Full).map_err(|e| e.to_string())?;
+    let code = db
+        .with_conn(|conn| regenerate_initial_setup_code(conn, now_unix_ms()))
+        .map_err(|e| e.to_string())?;
+    db.shutdown();
+
+    println!(
+        "New initial setup code generated (previous setup codes invalidated; expires in 15 minutes; shown once, NOT logged):\n\
+         \n\
+         \t{code}\n"
     );
     Ok(())
 }

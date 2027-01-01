@@ -44,6 +44,22 @@ pub fn build_app_router_with<A: RustEmbed + 'static>(
     app_api_routes: Router,
     openapi_doc: utoipa::openapi::OpenApi,
 ) -> Router {
+    let compat = crate::compatibility::CompatibilityConfig::default_for(
+        config.app_name.to_ascii_lowercase(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    build_app_router_with_compat::<A>(config, auth, app_api_routes, openapi_doc, &compat)
+}
+
+/// Builds a full FoundryKit router with custom embedded assets, composed OpenAPI, compatibility
+/// discovery (`/api/compatibility` + `/api/v1/compatibility`), and `GET /api/v1/auth/whoami`.
+pub fn build_app_router_with_compat<A: RustEmbed + 'static>(
+    config: &ServerConfig,
+    auth: Arc<Auth>,
+    app_api_routes: Router,
+    openapi_doc: utoipa::openapi::OpenApi,
+    compat_cfg: &crate::compatibility::CompatibilityConfig,
+) -> Router {
     let shared = AuthShared {
         auth,
         broker: Arc::new(EphemeralAuthBroker::new()),
@@ -73,12 +89,15 @@ pub fn build_app_router_with<A: RustEmbed + 'static>(
         ));
 
     let composed_doc = crate::openapi::compose_openapi(openapi_doc);
+    let compat_resp = crate::compatibility::build_response(compat_cfg, &composed_doc);
     let timeout_dur = Duration::from_secs(config.request_timeout_secs);
     crate::router_with::<A>()
         .merge(auth_api)
         .merge(app_api)
+        .merge(auth_routes::whoami_router(shared.clone()))
         .merge(auth_routes::cli_auth_router(shared.clone()))
         .merge(auth_routes::apple_callback_router(shared.clone()))
+        .merge(crate::compatibility::router(compat_resp))
         .merge(protected_docs_router(shared, composed_doc))
         .layer(ConcurrencyLimitLayer::new(config.max_concurrency))
         .layer(middleware::from_fn(

@@ -26,6 +26,7 @@ getrandom.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tracing.workspace = true
@@ -36,6 +37,7 @@ utoipa.workspace = true
 [dev-dependencies]
 foundry-client.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 webauthn-authenticator-rs.workspace = true
 webauthn-rs.workspace = true
 

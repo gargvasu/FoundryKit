@@ -82,11 +82,25 @@ pub async fn request_context(mut request: Request, next: Next) -> Response {
 
     let mut response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let elapsed = started.elapsed();
+    let latency_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     tracing::info!(parent: &span, status, latency_ms, "request complete");
 
     if let Ok(val) = HeaderValue::from_str(&id) {
         response.headers_mut().insert(&REQUEST_ID_HEADER, val);
+    }
+    // Optional Server-Timing header when FOUNDRY_SERVER_TIMING=1; never exposed on 401/403.
+    if status != 401
+        && status != 403
+        && std::env::var("FOUNDRY_SERVER_TIMING").as_deref() == Ok("1")
+    {
+        let dur_ms = elapsed.as_secs_f64() * 1000.0;
+        let timing = format!("app;dur={dur_ms:.2}");
+        if let Ok(val) = HeaderValue::from_str(&timing) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("server-timing"), val);
+        }
     }
     response
 }

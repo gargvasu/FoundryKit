@@ -508,6 +508,49 @@ pub(crate) fn consume_reauth(
     Ok(fresh)
 }
 
+/// Lifetime of a regenerated initial setup code (15 minutes).
+pub const SETUP_CODE_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Host-only pre-enrollment initial setup code regeneration.
+///
+/// Refuses to run once any passkey or Apple identity is enrolled so it can never bypass
+/// `emergency_reset` semantics on an already-enrolled instance.
+///
+/// # Errors
+/// [`AuthError::EnrollmentClosed`] if already enrolled, or [`AuthError::Store`] on DB failure.
+pub fn regenerate_initial_setup_code(conn: &Connection, now_ms: u64) -> Result<String, AuthError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| AuthError::Store(format!("regen setup tx: {e}")))?;
+    if has_any_credential(&tx)? {
+        return Err(AuthError::EnrollmentClosed);
+    }
+    let code = setup::generate_setup_code()?;
+    replace_recovery_code(
+        &tx,
+        "setup",
+        &code,
+        now_ms,
+        Some(now_ms + SETUP_CODE_TTL_MS),
+    )?;
+    audit::record(
+        &tx,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Admin,
+            actor_id: Some("root"),
+            action: "auth.setup_code.regenerate",
+            target: None,
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )?;
+    tx.commit()
+        .map_err(|e| AuthError::Store(format!("regen setup commit: {e}")))?;
+    Ok(code)
+}
+
 /// Inserts a new active recovery/setup code hash, invalidating any prior unconsumed codes.
 pub(crate) fn replace_recovery_code(
     conn: &Connection,

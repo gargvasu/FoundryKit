@@ -64,7 +64,33 @@ pub struct ErrorDetail {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
+
+#[derive(Serialize, ToSchema)]
+pub struct RenameCliDoc {
+    pub installation_nickname: Option<String>,
+    pub credential_nickname: Option<String>,
+}
+
+#[utoipa::path(get, path = "/api/compatibility", tag = "compatibility", operation_id = "get_compatibility", responses((status = 200, description = "Version-independent compatibility metadata", body = crate::compatibility::CompatibilityResponse)))]
+fn _doc_compatibility() {}
+
+#[utoipa::path(get, path = "/api/v1/compatibility", tag = "compatibility", operation_id = "get_compatibility_v1", responses((status = 200, description = "Versioned compatibility metadata", body = crate::compatibility::CompatibilityResponse)))]
+fn _doc_compatibility_v1() {}
+
+#[utoipa::path(get, path = "/api/v1/auth/whoami", tag = "auth", operation_id = "auth_whoami", security(("session_cookie" = []), ("bearer_auth" = [])), responses((status = 200, description = "Current authenticated owner or machine credential identity", body = crate::auth_routes::WhoamiResponse), (status = 400, description = "Mixed Cookie and Bearer auth rejected", body = ErrorEnvelope), (status = 401, description = "Unauthorized", body = ErrorEnvelope)))]
+fn _doc_whoami() {}
+
+#[utoipa::path(get, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "get_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), responses((status = 200, description = "CLI credential metadata"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+fn _doc_get_cli() {}
+
+#[utoipa::path(patch, path = "/api/v1/auth/cli/{id}", tag = "cli", operation_id = "rename_cli_installation", security(("session_cookie" = [])), params(("id" = String, Path, description = "CLI credential ID")), request_body = RenameCliDoc, responses((status = 200, description = "Updated CLI credential metadata"), (status = 404, description = "Not found", body = ErrorEnvelope)))]
+fn _doc_rename_cli() {}
+
+#[utoipa::path(delete, path = "/api/v1/auth/installations/{installation_id}", tag = "cli", operation_id = "revoke_installation_credentials", security(("session_cookie" = [])), params(("installation_id" = String, Path, description = "Random client installation ID")), responses((status = 200, description = "All active credentials for the installation revoked")))]
+fn _doc_revoke_installation() {}
 
 #[derive(Serialize, ToSchema)]
 pub struct RegisterStartRequest {
@@ -247,7 +273,10 @@ fn _doc_list_audit() {}
     modifiers(&SecuritySchemesAddon),
     paths(
         _doc_healthz,
+        _doc_compatibility,
+        _doc_compatibility_v1,
         _doc_auth_status,
+        _doc_whoami,
         _doc_auth_logout,
         _doc_register_start,
         _doc_register_finish,
@@ -270,7 +299,10 @@ fn _doc_list_audit() {}
         _doc_rotate_api_key,
         _doc_revoke_api_key,
         _doc_list_cli,
+        _doc_get_cli,
+        _doc_rename_cli,
         _doc_revoke_cli,
+        _doc_revoke_installation,
         _doc_device_start,
         _doc_device_poll,
         _doc_device_lookup,
@@ -296,6 +328,10 @@ fn _doc_list_audit() {}
         PkceStartRequest,
         PkceApproveRequest,
         PkceExchangeRequest,
+        RenameCliDoc,
+        crate::auth_routes::WhoamiResponse,
+        crate::compatibility::CompatibilityResponse,
+        crate::compatibility::CliCompatibility,
     ))
 )]
 pub struct FoundryApiDoc;

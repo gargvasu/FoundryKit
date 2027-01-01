@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod auth_routes;
+pub mod compatibility;
 pub mod config;
 pub mod error;
 pub mod healthcheck;

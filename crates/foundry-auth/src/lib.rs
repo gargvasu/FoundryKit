@@ -35,14 +35,15 @@ pub use db::{AUTH_MIGRATIONS, Migration, SharedDb, SyncMode};
 pub use error::AuthError;
 pub use store::{
     ABSOLUTE_TIMEOUT_MS, AppleIdentity, EmergencyResetOutcome, IDLE_TIMEOUT_MS, MAX_PASSKEYS,
-    MAX_SESSIONS, PasskeySummary, REAUTH_TTL_MS, SessionSummary, emergency_reset,
-    revoke_all_tokens_after_restore,
+    MAX_SESSIONS, PasskeySummary, REAUTH_TTL_MS, SETUP_CODE_TTL_MS, SessionSummary,
+    emergency_reset, regenerate_initial_setup_code, revoke_all_tokens_after_restore,
 };
 pub use tokens::{
-    ApiKeySummary, CliSummary, CredentialKind, DeviceAuthStarted, DevicePollResult,
-    EphemeralAuthBroker, IssuedApiKey, PendingDeviceInfo, VerifiedCredential, create_api_key,
-    list_api_keys, list_cli_installations, pkce_s256_challenge, revoke_api_key,
-    revoke_cli_installation, rotate_api_key, verify_bearer_token,
+    ApiKeySummary, CliSummary, ClientMetadata, ClientType, CredentialKind, DeviceAuthStarted,
+    DevicePollResult, EphemeralAuthBroker, IssuedApiKey, PendingDeviceInfo, VerifiedCredential,
+    attach_cli_metadata, create_api_key, get_cli_installation, list_api_keys,
+    list_cli_installations, pkce_s256_challenge, rename_cli_installation, revoke_api_key,
+    revoke_cli_installation, revoke_installation_credentials, rotate_api_key, verify_bearer_token,
 };
 pub use webauthn_rs::prelude::{
     CreationChallengeResponse as CreationOptions, PublicKeyCredential as AssertionCredential,

@@ -178,7 +178,14 @@ pub fn router(shared: AuthShared) -> Router {
         .route("/device/deny", post(device_deny))
         .route("/pkce/approve", post(pkce_approve))
         .route("/cli", get(list_cli))
-        .route("/cli/{id}", delete(revoke_cli))
+        .route(
+            "/cli/{id}",
+            get(get_cli).patch(rename_cli).delete(revoke_cli),
+        )
+        .route(
+            "/installations/{installation_id}",
+            delete(revoke_installation),
+        )
         .route("/audit", get(list_audit))
         .route("/apple/status", get(apple_status))
         .route("/apple/login", get(apple_login))
@@ -749,6 +756,117 @@ async fn revoke_cli(
 struct AuditQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+/// Authenticated identity inspection endpoint (`GET /api/v1/auth/whoami`).
+/// Accepts owner session cookie OR Bearer credential; rejects mixed auth with `400 ambiguous_auth`.
+pub fn whoami_router(shared: AuthShared) -> Router {
+    Router::new()
+        .route("/api/v1/auth/whoami", get(whoami))
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            crate::security::require_session_or_bearer,
+        ))
+        .with_state(shared)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WhoamiResponse {
+    pub actor_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub owner: bool,
+    pub scopes: Vec<String>,
+}
+
+async fn whoami(
+    cred: Option<axum::extract::Extension<foundry_auth::VerifiedCredential>>,
+) -> Json<WhoamiResponse> {
+    match cred {
+        Some(axum::extract::Extension(c)) => Json(WhoamiResponse {
+            actor_kind: match c.kind {
+                foundry_auth::CredentialKind::ApiKey => "api_key".to_owned(),
+                foundry_auth::CredentialKind::Cli => "cli".to_owned(),
+            },
+            credential_id: Some(c.id),
+            label: Some(c.label),
+            owner: false,
+            scopes: c.scopes,
+        }),
+        None => Json(WhoamiResponse {
+            actor_kind: "owner_session".to_owned(),
+            credential_id: None,
+            label: Some("owner".to_owned()),
+            owner: true,
+            scopes: vec!["*".to_owned()],
+        }),
+    }
+}
+
+async fn get_cli(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<foundry_auth::CliSummary>, ApiError> {
+    require_owner_session(&s, &headers)?;
+    s.auth
+        .db()
+        .with_conn(|c| tokens::get_cli_installation(c, &id))
+        .map(Json)
+        .map_err(map_auth_error)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct RenameCliBody {
+    installation_nickname: Option<String>,
+    credential_nickname: Option<String>,
+}
+
+async fn rename_cli(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RenameCliBody>,
+) -> Result<Json<foundry_auth::CliSummary>, ApiError> {
+    require_owner_session(&s, &headers)?;
+    s.auth
+        .db()
+        .with_conn(|c| {
+            tokens::rename_cli_installation(
+                c,
+                &id,
+                body.installation_nickname.as_deref(),
+                body.credential_nickname.as_deref(),
+                now_unix_ms(),
+            )
+        })
+        .map(Json)
+        .map_err(map_auth_error)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct RevokeInstallationResponse {
+    installation_id: String,
+    revoked_count: usize,
+}
+
+async fn revoke_installation(
+    State(s): State<AuthShared>,
+    headers: HeaderMap,
+    Path(installation_id): Path<String>,
+) -> Result<Json<RevokeInstallationResponse>, ApiError> {
+    require_owner_session(&s, &headers)?;
+    let revoked_count = s
+        .auth
+        .db()
+        .with_conn(|c| tokens::revoke_installation_credentials(c, &installation_id, now_unix_ms()))
+        .map_err(map_auth_error)?;
+    Ok(Json(RevokeInstallationResponse {
+        installation_id,
+        revoked_count,
+    }))
 }
 
 async fn list_audit(
