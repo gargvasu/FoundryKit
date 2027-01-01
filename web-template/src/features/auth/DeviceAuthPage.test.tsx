@@ -66,9 +66,7 @@ describe('DeviceAuthPage', () => {
       scopes: ['tasks:read'],
       expires_at_ms: Date.now() + 300_000,
     })
-    const denySpy = vi
-      .spyOn(authApi, 'denyDevice')
-      .mockResolvedValue(undefined)
+    const denySpy = vi.spyOn(authApi, 'denyDevice').mockResolvedValue(undefined)
 
     render(<DeviceAuthPage appName="FoundryKit" mode="device" />)
     fireEvent.change(screen.getByLabelText('Device code'), {

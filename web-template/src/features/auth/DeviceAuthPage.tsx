@@ -211,7 +211,7 @@ export function DeviceAuthPage({
     >
       {state.kind === 'approved' && (
         <section
-          className="space-y-4 rounded-2xl border bg-surface p-5 text-center"
+          className="bg-surface space-y-4 rounded-2xl border p-5 text-center"
           role="status"
         >
           <p className="text-base font-semibold">Device approved</p>
@@ -230,7 +230,7 @@ export function DeviceAuthPage({
 
       {state.kind === 'denied' && (
         <section
-          className="space-y-4 rounded-2xl border bg-surface p-5 text-center"
+          className="bg-surface space-y-4 rounded-2xl border p-5 text-center"
           role="status"
         >
           <p className="text-base font-semibold">Authorization denied</p>
@@ -248,7 +248,7 @@ export function DeviceAuthPage({
       )}
 
       {state.kind !== 'approved' && state.kind !== 'denied' && (
-        <section className="space-y-4 rounded-2xl border bg-surface p-5">
+        <section className="bg-surface space-y-4 rounded-2xl border p-5">
           {!isPkce && (
             <form onSubmit={onLookupSubmit} className="space-y-3">
               <label
@@ -268,7 +268,7 @@ export function DeviceAuthPage({
                   placeholder="ABCD-EFGH"
                   autoComplete="off"
                   spellCheck={false}
-                  className="font-mono uppercase tracking-wider"
+                  className="font-mono tracking-wider uppercase"
                 />
                 <Button
                   type="submit"
@@ -284,7 +284,7 @@ export function DeviceAuthPage({
 
           {state.kind === 'error' && (
             <p
-              className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-sm text-danger"
+              className="border-danger/40 bg-danger/10 text-danger rounded-xl border p-3 text-sm"
               role="alert"
             >
               {state.message}
@@ -368,7 +368,7 @@ export function DeviceAuthPage({
                             <span
                               className={`rounded-full px-2.5 py-0.5 font-mono text-xs ${
                                 d.isWrite
-                                  ? 'border border-danger/40 bg-danger/10 text-danger'
+                                  ? 'border-danger/40 bg-danger/10 text-danger border'
                                   : 'border bg-muted text-foreground'
                               }`}
                             >

@@ -448,7 +448,11 @@ export function SecuritySettings({
           const activeCliCount = cliList.filter((c) => !c.revoked_at_ms).length
           const groups = new Map<
             string,
-            { label: string; installationId: string | null; items: CliSummary[] }
+            {
+              label: string
+              installationId: string | null
+              items: CliSummary[]
+            }
           >()
           for (const c of cliList) {
             const key = c.installation_id ?? `__ungrouped__:${c.id}`
