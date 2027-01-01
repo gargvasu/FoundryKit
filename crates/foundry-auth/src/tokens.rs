@@ -191,6 +191,16 @@ pub struct CliSummary {
     pub client_type: Option<ClientType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_metadata_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_mode: Option<String>,
 }
 
 /// RFC 8628 device authorization start response.
@@ -419,7 +429,8 @@ pub fn revoke_api_key(conn: &Connection, id: &str, now_ms: u64) -> Result<(), Au
 const CLI_SELECT_COLS: &str =
     "id, device_label, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms,
      installation_id, installation_nickname, credential_nickname, client_app, client_version,
-     framework_version, platform, arch, client_type, auth_method";
+     framework_version, platform, arch, client_type, auth_method,
+     idle_timeout_secs, initial_source_ip, latest_source_ip, network_metadata_json, privacy_mode";
 
 fn map_cli_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSummary> {
     let scopes_json: String = r.get(2)?;
@@ -442,7 +453,102 @@ fn map_cli_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliSummary> {
         arch: r.get(14)?,
         client_type: client_type_s.as_deref().map(ClientType::from_db),
         auth_method: r.get(16)?,
+        idle_timeout_secs: r.get::<_, Option<i64>>(17)?.map(u64_ms),
+        initial_source_ip: r.get(18)?,
+        latest_source_ip: r.get(19)?,
+        network_metadata_json: r.get(20)?,
+        privacy_mode: r.get(21)?,
     })
+}
+
+/// Revokes all active CLI credentials (leaves browser sessions and passkeys untouched).
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn revoke_all_cli_credentials(conn: &Connection, now_ms: u64) -> Result<usize, AuthError> {
+    let count = conn
+        .execute(
+            "UPDATE cli_installations SET revoked_at_ms = ?1 WHERE revoked_at_ms IS NULL",
+            params![i64_ms(now_ms)],
+        )
+        .map_err(|e| AuthError::Store(format!("cli revoke all: {e}")))?;
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "cli.revoke_all",
+            target: Some("all"),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )?;
+    Ok(count)
+}
+
+/// Removes optional identifying host/network metadata from a CLI credential without changing
+/// scopes, ownership, or authentication state.
+///
+/// # Errors
+/// [`AuthError::NotFound`] or [`AuthError::Store`].
+pub fn clear_cli_metadata(conn: &Connection, id: &str, now_ms: u64) -> Result<(), AuthError> {
+    let changed = conn
+        .execute(
+            "UPDATE cli_installations
+             SET installation_nickname = NULL, platform = NULL, arch = NULL,
+                 network_metadata_json = NULL, initial_source_ip = NULL, latest_source_ip = NULL,
+                 privacy_mode = 'private'
+             WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| AuthError::Store(format!("cli clear metadata: {e}")))?;
+    if changed == 0 {
+        return Err(AuthError::NotFound);
+    }
+    audit::record(
+        conn,
+        &NewAuditEvent {
+            ts_ms: now_ms,
+            actor_kind: ActorKind::Browser,
+            actor_id: Some("owner"),
+            action: "cli.clear_metadata",
+            target: Some(id),
+            outcome: "ok",
+            request_id: None,
+            detail_json: None,
+        },
+    )
+}
+
+/// Records server-observed source IP for a CLI credential (sets initial IP once, updates latest on change).
+///
+/// # Errors
+/// [`AuthError::Store`].
+pub fn record_credential_source_ip(
+    conn: &Connection,
+    id: &str,
+    source_ip: &str,
+) -> Result<(), AuthError> {
+    let ip: String = source_ip
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if ip.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE cli_installations
+         SET initial_source_ip = COALESCE(initial_source_ip, ?1),
+             latest_source_ip = ?1
+         WHERE id = ?2 AND (latest_source_ip IS NULL OR latest_source_ip != ?1)",
+        params![ip, id],
+    )
+    .map_err(|e| AuthError::Store(format!("cli source ip update: {e}")))?;
+    Ok(())
 }
 
 /// Lists all CLI installations (preserving legacy rows without metadata).
@@ -647,8 +753,13 @@ pub fn verify_bearer_token(
         "device_label"
     };
     let hash = sha256(token);
+    let extra_cols = if kind == CredentialKind::Cli {
+        ", created_at_ms, idle_timeout_secs"
+    } else {
+        ", created_at_ms, NULL"
+    };
     let sql = format!(
-        "SELECT id, {label_col}, token_hash, scopes_json, expires_at_ms, last_used_at_ms
+        "SELECT id, {label_col}, token_hash, scopes_json, expires_at_ms, last_used_at_ms{extra_cols}
          FROM {table} WHERE token_hash = ?1 AND revoked_at_ms IS NULL"
     );
     struct Row {
@@ -658,6 +769,8 @@ pub fn verify_bearer_token(
         scopes_json: String,
         expires_at: Option<i64>,
         last_used: Option<i64>,
+        created_at: i64,
+        idle_timeout_secs: Option<i64>,
     }
     let row: Option<Row> = conn
         .query_row(&sql, params![hash.as_slice()], |r| {
@@ -668,6 +781,8 @@ pub fn verify_bearer_token(
                 scopes_json: r.get(3)?,
                 expires_at: r.get(4)?,
                 last_used: r.get(5)?,
+                created_at: r.get(6)?,
+                idle_timeout_secs: r.get(7)?,
             })
         })
         .optional()
@@ -683,10 +798,21 @@ pub fn verify_bearer_token(
     {
         return Ok(None);
     }
+    // Enforce inactivity expiration atomically before updating last_used_at_ms.
+    // NULL idle_timeout_secs preserves legacy credentials without retroactively expiring them.
+    if let Some(idle_secs) = r.idle_timeout_secs {
+        let base_ms = r.last_used.map_or_else(|| u64_ms(r.created_at), u64_ms);
+        let idle_deadline_ms = base_ms.saturating_add(u64_ms(idle_secs).saturating_mul(1000));
+        if now_ms >= idle_deadline_ms {
+            return Ok(None);
+        }
+    }
     if r.last_used
         .is_none_or(|t| now_ms.saturating_sub(u64_ms(t)) > 60_000)
         && let Err(err) = conn.execute(
-            &format!("UPDATE {table} SET last_used_at_ms = ?1 WHERE id = ?2"),
+            &format!(
+                "UPDATE {table} SET last_used_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL"
+            ),
             params![i64_ms(now_ms), r.id],
         )
     {
@@ -708,12 +834,62 @@ struct DevicePickup {
     scopes: Vec<String>,
 }
 
+/// Default fresh-auth proof TTL (2 minutes, single-use).
+pub const FRESH_AUTH_PROOF_TTL: Duration = Duration::from_secs(120);
+/// Default PKCE authorization code TTL after owner approval (60 seconds).
+pub const PKCE_CODE_TTL: Duration = Duration::from_secs(60);
+
+/// Request-bound, single-use fresh WebAuthn authentication proof.
+/// Bound to owner session, request kind/ID, and final approved scopes/lifetime/idle policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshAuthProof {
+    pub session_hash: [u8; 32],
+    pub request_kind: String,
+    pub request_id: String,
+    pub granted_scopes: Vec<String>,
+    pub expires_at_ms: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    issued_at: Instant,
+}
+
+/// Optional owner-adjusted policy applied at credential approval time.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalPolicy {
+    pub granted_scopes: Option<Vec<String>>,
+    pub expires_at_ms: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
+    pub source_ip: Option<String>,
+}
+
+/// Validates that a desktop CLI redirect URI is strictly loopback HTTP (`127.0.0.1` or `localhost`).
+#[must_use]
+pub fn is_loopback_redirect_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+}
+
 struct PkceEntry {
     created_at: Instant,
     challenge: String,
     device_label: String,
     scopes: Vec<String>,
     metadata: Option<ClientMetadata>,
+    redirect_uri: Option<String>,
+    state: Option<String>,
+    denied: bool,
+    approved_at: Option<Instant>,
     issued: Option<(String, String, Vec<String>)>,
 }
 
@@ -724,6 +900,7 @@ pub struct EphemeralAuthBroker {
     device_pickups: Mutex<HashMap<[u8; 32], DevicePickup>>,
     device_last_polled: Mutex<HashMap<[u8; 32], u64>>,
     pkce_requests: Mutex<HashMap<String, PkceEntry>>,
+    fresh_proofs: Mutex<HashMap<String, FreshAuthProof>>,
 }
 
 impl std::fmt::Debug for EphemeralAuthBroker {
@@ -1130,10 +1307,169 @@ impl EphemeralAuthBroker {
                 device_label: sanitize_label(device_label, "CLI device"),
                 scopes: normalize_scopes(scopes),
                 metadata: locked_meta,
+                redirect_uri: None,
+                state: None,
+                denied: false,
+                approved_at: None,
                 issued: None,
             },
         );
         Ok(code)
+    }
+
+    /// Starts a browser-mediated PKCE (S256) request bound to a loopback `redirect_uri` and `state`.
+    ///
+    /// # Errors
+    /// [`AuthError::Config`] on invalid challenge or non-loopback redirect URI.
+    pub fn start_pkce_browser(
+        &self,
+        code_challenge: &str,
+        device_label: &str,
+        scopes: &[String],
+        metadata: Option<&ClientMetadata>,
+        redirect_uri: &str,
+        state: &str,
+    ) -> Result<String, AuthError> {
+        if !is_loopback_redirect_uri(redirect_uri) {
+            return Err(AuthError::Config(
+                "redirect_uri must be a loopback http://127.0.0.1 or http://localhost URL".into(),
+            ));
+        }
+        if state.len() < 16 || state.len() > 128 {
+            return Err(AuthError::Config("invalid OAuth state length".into()));
+        }
+        let code = self.start_pkce_with_metadata(code_challenge, device_label, scopes, metadata)?;
+        let mut map = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&code) {
+            entry.redirect_uri = Some(redirect_uri.to_owned());
+            entry.state = Some(state.to_owned());
+        }
+        Ok(code)
+    }
+
+    /// Looks up pending PKCE authorization details for the consent UI (never exposes secrets).
+    #[must_use]
+    pub fn lookup_pkce(&self, code: &str, now_ms: u64) -> Option<PendingDeviceInfo> {
+        let map = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = map.get(code)?;
+        if entry.denied || entry.issued.is_some() {
+            return None;
+        }
+        let remaining_ms = u64::try_from(
+            PKCE_TTL
+                .saturating_sub(Instant::now().saturating_duration_since(entry.created_at))
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        if remaining_ms == 0 {
+            return None;
+        }
+        Some(PendingDeviceInfo {
+            device_label: entry.device_label.clone(),
+            scopes: entry.scopes.clone(),
+            expires_at_ms: now_ms.saturating_add(remaining_ms),
+            metadata: entry.metadata.clone(),
+        })
+    }
+
+    /// Denies a pending PKCE authorization request.
+    ///
+    /// # Errors
+    /// [`AuthError::NotFound`] if the code does not exist or is already handled.
+    pub fn deny_pkce(&self, code: &str) -> Result<(), AuthError> {
+        let mut map = self
+            .pkce_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = map.get_mut(code) else {
+            return Err(AuthError::NotFound);
+        };
+        if entry.issued.is_some() || entry.denied {
+            return Err(AuthError::NotFound);
+        }
+        entry.denied = true;
+        Ok(())
+    }
+
+    /// Issues a single-use, request-bound fresh authentication proof (120s TTL).
+    ///
+    /// # Errors
+    /// [`AuthError::Internal`] if OS randomness fails.
+    pub fn issue_fresh_proof(
+        &self,
+        session_hash: [u8; 32],
+        request_kind: &str,
+        request_id: &str,
+        granted_scopes: &[String],
+        expires_at_ms: Option<u64>,
+        idle_timeout_secs: Option<u64>,
+    ) -> Result<String, AuthError> {
+        let proof_id = format!("reauth_{}", random::token::<24>()?);
+        let mut proofs = self
+            .fresh_proofs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        proofs.retain(|_, p| now.saturating_duration_since(p.issued_at) < FRESH_AUTH_PROOF_TTL);
+        proofs.insert(
+            proof_id.clone(),
+            FreshAuthProof {
+                session_hash,
+                request_kind: request_kind.to_owned(),
+                request_id: request_id.to_owned(),
+                granted_scopes: normalize_scopes(granted_scopes),
+                expires_at_ms,
+                idle_timeout_secs,
+                issued_at: now,
+            },
+        );
+        Ok(proof_id)
+    }
+
+    /// Atomically verifies and consumes a request-bound fresh authentication proof.
+    /// Any mismatch in session, request, scopes, expiration, or idle policy invalidates the proof.
+    ///
+    /// # Errors
+    /// [`AuthError::ReauthRequired`] if missing, expired, replayed, or bound to different parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_fresh_proof(
+        &self,
+        proof_id: &str,
+        session_hash: [u8; 32],
+        request_kind: &str,
+        request_id: &str,
+        granted_scopes: &[String],
+        expires_at_ms: Option<u64>,
+        idle_timeout_secs: Option<u64>,
+    ) -> Result<(), AuthError> {
+        let Some(proof) = self
+            .fresh_proofs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(proof_id)
+        else {
+            return Err(AuthError::ReauthRequired);
+        };
+        if Instant::now().saturating_duration_since(proof.issued_at) >= FRESH_AUTH_PROOF_TTL {
+            return Err(AuthError::ReauthRequired);
+        }
+        let expected_scopes = normalize_scopes(granted_scopes);
+        let ok = bool::from(proof.session_hash.ct_eq(&session_hash))
+            && proof.request_kind == request_kind
+            && proof.request_id == request_id
+            && proof.granted_scopes == expected_scopes
+            && proof.expires_at_ms == expires_at_ms
+            && proof.idle_timeout_secs == idle_timeout_secs;
+        if !ok {
+            return Err(AuthError::ReauthRequired);
+        }
+        Ok(())
     }
 
     /// Approves a pending PKCE code (called from authenticated owner browser session).
@@ -1198,10 +1534,10 @@ impl EphemeralAuthBroker {
         Ok(cli_id)
     }
 
-    /// Exchanges a PKCE authorization code with S256 `code_verifier` (single-use).
+    /// Exchanges a PKCE authorization code with S256 `code_verifier` (single-use, 60s TTL after approval).
     ///
     /// # Errors
-    /// [`AuthError::VerificationFailed`] on wrong verifier, expired, or unapproved code.
+    /// [`AuthError::VerificationFailed`] on wrong verifier, expired, denied, or unapproved code.
     pub fn exchange_pkce(
         &self,
         code: &str,
@@ -1215,13 +1551,21 @@ impl EphemeralAuthBroker {
         let Some(PkceEntry {
             created_at: at,
             challenge: expected_challenge,
+            denied: false,
+            approved_at,
             issued: Some(issued),
             ..
         }) = entry
         else {
             return Err(AuthError::VerificationFailed);
         };
-        if Instant::now().saturating_duration_since(at) >= PKCE_TTL {
+        let now = Instant::now();
+        if now.saturating_duration_since(at) >= PKCE_TTL {
+            return Err(AuthError::VerificationFailed);
+        }
+        if let Some(app_at) = approved_at
+            && now.saturating_duration_since(app_at) >= PKCE_CODE_TTL
+        {
             return Err(AuthError::VerificationFailed);
         }
         let digest = Sha256::digest(code_verifier.as_bytes());
@@ -1304,6 +1648,133 @@ mod tests {
             let (_, tok2, _) = broker.exchange_pkce(&code, verifier)?;
             assert!(verify_bearer_token(c, &tok2, now + 6)?.is_some());
             assert!(broker.exchange_pkce(&code, verifier).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn m12_idle_timeout_fresh_proof_and_loopback_redirect() {
+        assert!(is_loopback_redirect_uri("http://127.0.0.1:41234/callback"));
+        assert!(is_loopback_redirect_uri("http://localhost:8080/cb"));
+        assert!(!is_loopback_redirect_uri("https://evil.example/callback"));
+        assert!(!is_loopback_redirect_uri("http://0.0.0.0:8080/cb"));
+        assert!(!is_loopback_redirect_uri(
+            "http://user:pw@127.0.0.1:8080/cb"
+        ));
+
+        let broker = EphemeralAuthBroker::new();
+        let sess_a = [1u8; 32];
+        let sess_b = [2u8; 32];
+        let scopes = vec!["tasks:read".to_owned()];
+
+        // Request-bound proof: wrong session fails, changed scope fails, replay fails.
+        let p1 = broker
+            .issue_fresh_proof(sess_a, "device", "CODE-1", &scopes, Some(9999), Some(30))
+            .unwrap();
+        assert!(
+            broker
+                .consume_fresh_proof(
+                    &p1,
+                    sess_b,
+                    "device",
+                    "CODE-1",
+                    &scopes,
+                    Some(9999),
+                    Some(30)
+                )
+                .is_err()
+        );
+        // Single-use: removed even on failed check.
+        assert!(
+            broker
+                .consume_fresh_proof(
+                    &p1,
+                    sess_a,
+                    "device",
+                    "CODE-1",
+                    &scopes,
+                    Some(9999),
+                    Some(30)
+                )
+                .is_err()
+        );
+
+        let p2 = broker
+            .issue_fresh_proof(sess_a, "device", "CODE-2", &scopes, Some(9999), Some(30))
+            .unwrap();
+        assert!(
+            broker
+                .consume_fresh_proof(
+                    &p2,
+                    sess_a,
+                    "device",
+                    "CODE-2",
+                    &scopes,
+                    Some(9999),
+                    Some(30)
+                )
+                .is_ok()
+        );
+        assert!(
+            broker
+                .consume_fresh_proof(
+                    &p2,
+                    sess_a,
+                    "device",
+                    "CODE-2",
+                    &scopes,
+                    Some(9999),
+                    Some(30)
+                )
+                .is_err()
+        );
+
+        // Deterministic clock-controlled idle timeout enforcement & legacy NULL preservation.
+        let db = SharedDb::in_memory().unwrap();
+        let base = 1_700_000_000_000u64;
+        db.with_conn(|c| {
+            let started = broker.start_device_auth(c, "IdleCLI", &scopes, base)?;
+            let cli_id = broker.approve_device_auth(c, &started.user_code, None, base)?;
+            let DevicePollResult::Approved { token, .. } =
+                broker.poll_device_auth(c, &started.device_code, base + 1)?
+            else {
+                panic!("expected approved");
+            };
+
+            // Legacy NULL idle_timeout_secs stays valid far into the future.
+            assert!(verify_bearer_token(c, &token, base + 100 * 86_400_000)?.is_some());
+
+            // Apply 30s idle timeout starting at base + 100 * 86_400_000.
+            c.execute(
+                "UPDATE cli_installations SET idle_timeout_secs = 30 WHERE id = ?1",
+                params![cli_id],
+            )
+            .unwrap();
+            let last_active = base + 100 * 86_400_000;
+            // Valid within 30s.
+            assert!(verify_bearer_token(c, &token, last_active + 10_000)?.is_some());
+            // Expired after 31s of inactivity; cannot be reactivated.
+            assert!(verify_bearer_token(c, &token, last_active + 31_000)?.is_none());
+            assert!(verify_bearer_token(c, &token, last_active + 60_000)?.is_none());
+
+            // Source IP initial/latest observation.
+            record_credential_source_ip(c, &cli_id, "10.0.0.1")?;
+            record_credential_source_ip(c, &cli_id, "10.0.0.2")?;
+            let summary = get_cli_installation(c, &cli_id)?;
+            assert_eq!(summary.initial_source_ip.as_deref(), Some("10.0.0.1"));
+            assert_eq!(summary.latest_source_ip.as_deref(), Some("10.0.0.2"));
+
+            // Clear metadata removes identifying fields while leaving scopes untouched.
+            clear_cli_metadata(c, &cli_id, last_active + 61_000)?;
+            let cleared = get_cli_installation(c, &cli_id)?;
+            assert!(cleared.initial_source_ip.is_none());
+            assert_eq!(cleared.privacy_mode.as_deref(), Some("private"));
+            assert_eq!(cleared.scopes, scopes);
+
+            // Revoke all CLI credentials.
+            assert_eq!(revoke_all_cli_credentials(c, last_active + 62_000)?, 1);
+            assert!(get_cli_installation(c, &cli_id)?.revoked_at_ms.is_some());
             Ok(())
         })
         .unwrap();

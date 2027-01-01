@@ -9,6 +9,7 @@ pub mod apple;
 pub mod audit;
 pub mod db;
 mod error;
+pub mod permissions;
 pub mod random;
 pub mod setup;
 pub mod staging;
@@ -33,17 +34,20 @@ pub use apple::{
 pub use audit::{ActorKind, AuditEvent, NewAuditEvent};
 pub use db::{AUTH_MIGRATIONS, Migration, SharedDb, SyncMode};
 pub use error::AuthError;
+pub use permissions::{PermissionPreset, PermissionRegistry, ScopeAccess, ScopeDefinition};
 pub use store::{
     ABSOLUTE_TIMEOUT_MS, AppleIdentity, EmergencyResetOutcome, IDLE_TIMEOUT_MS, MAX_PASSKEYS,
     MAX_SESSIONS, PasskeySummary, REAUTH_TTL_MS, SETUP_CODE_TTL_MS, SessionSummary,
     emergency_reset, regenerate_initial_setup_code, revoke_all_tokens_after_restore,
 };
 pub use tokens::{
-    ApiKeySummary, CliSummary, ClientMetadata, ClientType, CredentialKind, DeviceAuthStarted,
-    DevicePollResult, EphemeralAuthBroker, IssuedApiKey, PendingDeviceInfo, VerifiedCredential,
-    attach_cli_metadata, create_api_key, get_cli_installation, list_api_keys,
-    list_cli_installations, pkce_s256_challenge, rename_cli_installation, revoke_api_key,
-    revoke_cli_installation, revoke_installation_credentials, rotate_api_key, verify_bearer_token,
+    ApiKeySummary, ApprovalPolicy, CliSummary, ClientMetadata, ClientType, CredentialKind,
+    DeviceAuthStarted, DevicePollResult, EphemeralAuthBroker, FreshAuthProof, IssuedApiKey,
+    PendingDeviceInfo, VerifiedCredential, attach_cli_metadata, clear_cli_metadata, create_api_key,
+    get_cli_installation, is_loopback_redirect_uri, list_api_keys, list_cli_installations,
+    pkce_s256_challenge, record_credential_source_ip, rename_cli_installation,
+    revoke_all_cli_credentials, revoke_api_key, revoke_cli_installation,
+    revoke_installation_credentials, rotate_api_key, verify_bearer_token,
 };
 pub use webauthn_rs::prelude::{
     CreationChallengeResponse as CreationOptions, PublicKeyCredential as AssertionCredential,

@@ -153,6 +153,17 @@ CREATE INDEX IF NOT EXISTS idx_cli_installation_id ON cli_installations(installa
 ALTER TABLE device_auth_requests ADD COLUMN metadata_json TEXT;
 "#,
     },
+    Migration {
+        version: 4,
+        name: "cli_lifecycle_and_network_metadata",
+        sql: r#"
+ALTER TABLE cli_installations ADD COLUMN idle_timeout_secs INTEGER;
+ALTER TABLE cli_installations ADD COLUMN initial_source_ip TEXT;
+ALTER TABLE cli_installations ADD COLUMN latest_source_ip TEXT;
+ALTER TABLE cli_installations ADD COLUMN network_metadata_json TEXT;
+ALTER TABLE cli_installations ADD COLUMN privacy_mode TEXT;
+"#,
+    },
 ];
 
 /// Durability mode for WAL SQLite connections.
