@@ -1,0 +1,58 @@
+# Generic hardened production Docker Compose template for FoundryKit applications.
+# Generalized from DayPlan deploy/compose.production.yml (94deebbcaaaf79d67d512f35be256eb49cdb6151).
+# Keep actual operational values outside Git in a mode-0600 env file.
+name: ${APP_PROJECT:-foundry-app}
+
+services:
+  app:
+    image: ${APP_IMAGE:?set APP_IMAGE}
+    container_name: ${APP_CONTAINER:-foundry-app}
+    user: "${APP_UID:-65532}:${APP_GID:-65532}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      FOUNDRY_APP_NAME: ${APP_NAME:-app}
+      FOUNDRY_BIND: 0.0.0.0:8080
+      FOUNDRY_DATA_DIR: /data
+      FOUNDRY_RP_ID: ${APP_HOSTNAME:?set APP_HOSTNAME}
+      FOUNDRY_ORIGIN: https://${APP_HOSTNAME:?set APP_HOSTNAME}
+      FOUNDRY_LOG: ${APP_LOG:-info}
+      FOUNDRY_LOG_FORMAT: ${APP_LOG_FORMAT:-json}
+      FOUNDRY_TRUSTED_PROXY_HOPS: ${APP_TRUSTED_PROXY_HOPS:-1}
+      FOUNDRY_APPLE_CONFIG_FILE: ${APP_APPLE_CONFIG_FILE:-}
+    volumes:
+      - type: bind
+        source: ${APP_DATA_DIR:?set APP_DATA_DIR}/db
+        target: /data/db
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${APP_DATA_DIR:?set APP_DATA_DIR}/storage
+        target: /data/storage
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${APP_SECRETS_DIR:?set APP_SECRETS_DIR}
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: ${APP_MEM_LIMIT:-256m}
+    cpus: ${APP_CPUS:-1}
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/app-server", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

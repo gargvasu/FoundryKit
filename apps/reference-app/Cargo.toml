@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "reference-app"
+description = "Single-owner FoundryKit application generated from templates/app-minimal."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "PolyForm-Noncommercial-1.0.0"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+foundry-auth = { path = "../../crates/foundry-auth" }
+foundry-server = { path = "../../crates/foundry-server" }
+rusqlite = { version = "0.39", default-features = false, features = ["bundled", "backup"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

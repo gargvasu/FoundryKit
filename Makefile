@@ -59,9 +59,32 @@ web-build: $(WEB_DEPS) ## Build web-template into web-template/dist
 build: web-build ## Build release binary with embedded UI
 	cargo build --release $(CARGO_LOCKED) -p foundry-server
 
-docker: ## Build container image (arrives in M7)
-	@echo "docker build arrives in M7 (see deploy/)" >&2
-	@exit 1
+docker: ## Build the portable multi-stage container image (ARM64/AMD64)
+	DOCKER_BUILDKIT=1 docker build -f deploy/Dockerfile \
+		--build-arg RUST_VERSION=$(RUST_VERSION) \
+		--build-arg NODE_MAJOR=$(NODE_MAJOR) \
+		-t $(IMAGE) .
+
+deploy: ## Deploy using private FOUNDRY_DEPLOY_ENV
+	scripts/deploy.sh deploy
+
+update: ## Update deployment using private FOUNDRY_DEPLOY_ENV
+	scripts/deploy.sh update
+
+status: ## Check deployment status
+	scripts/deploy.sh status
+
+logs: ## Show deployment logs
+	scripts/deploy.sh logs
+
+backup: ## Run encrypted Git backup (requires env vars; see docs/backups-and-secrets.md)
+	scripts/backup.sh
+
+restore: ## Decrypt, verify, and restore backup (requires env vars)
+	scripts/restore.sh
+
+rollback: ## Show/perform rollback instructions
+	scripts/deploy.sh rollback
 
 clean: ## Remove build artifacts
 	cargo clean

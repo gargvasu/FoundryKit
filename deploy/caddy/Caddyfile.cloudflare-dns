@@ -1,0 +1,7 @@
+# Example Caddy reverse proxy using Cloudflare DNS-01 TLS challenge (custom domain).
+app.example.com {
+  tls {
+    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+  }
+  reverse_proxy 127.0.0.1:8080
+}
