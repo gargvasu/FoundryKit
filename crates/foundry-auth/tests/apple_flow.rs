@@ -517,8 +517,26 @@ async fn full_link_login_rotation_negative_checks_restart_and_unlink() {
         reopened.apple_unlink(&apple_session),
         Err(AuthError::ReauthRequired)
     ));
-    reauth(&reopened, &mut pk, origin_str, &apple_session);
-    reopened.apple_unlink(&apple_session).unwrap();
+    // Verify an owner authenticated via Apple Sign-In can enroll a new passkey
+    // without lockout so long-lived credential issuance/rotation remains recoverable.
+    let before_count = reopened.apple_status().passkey_count;
+    let (reg_tok, reg_opts) = reopened
+        .register_start(Some(&apple_session), None, Some("Second Passkey"))
+        .unwrap();
+    let mut second_pk = SoftPasskey::new(true);
+    let second_cred = second_pk
+        .do_registration(Url::parse(origin_str).unwrap(), reg_opts)
+        .unwrap();
+    let new_sess = reopened
+        .register_finish(Some(&apple_session), &reg_tok, &second_cred, None, None)
+        .unwrap();
+    // Session fixation defense: enrolling rotates the session token.
+    assert!(!reopened.is_authenticated(&apple_session));
+    assert!(reopened.is_authenticated(&new_sess));
+    assert_eq!(reopened.apple_status().passkey_count, before_count + 1);
+    reauth(&reopened, &mut second_pk, origin_str, &new_sess);
+
+    reopened.apple_unlink(&new_sess).unwrap();
     assert!(!reopened.apple_status().linked);
     assert!(!reopened.apple_status().login_available);
 

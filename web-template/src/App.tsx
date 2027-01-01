@@ -7,6 +7,8 @@ import { PwaBanner } from '@/features/shell/PwaBanner'
 import { setUnauthorizedHandler } from '@/lib/api'
 import { authApi, type AuthState } from '@/lib/authApi'
 
+const APP_NAME = 'FoundryKit'
+
 export function App() {
   const [authState, setAuthState] = useState<AuthState | null>(null)
   const [appleAvailable, setAppleAvailable] = useState(false)
@@ -44,7 +46,7 @@ export function App() {
       <PwaBanner />
       {authState === 'setup_required' && (
         <SetupScreen
-          appName="FoundryKit"
+          appName={APP_NAME}
           onAuthenticated={(s) => {
             setAuthState(s)
           }}
@@ -52,7 +54,7 @@ export function App() {
       )}
       {authState === 'login_required' && (
         <LoginScreen
-          appName="FoundryKit"
+          appName={APP_NAME}
           appleLoginAvailable={appleAvailable}
           onAuthenticated={(s) => {
             setAuthState(s)
@@ -61,9 +63,9 @@ export function App() {
       )}
       {authState === 'authenticated' &&
         (window.location.pathname === '/auth/device' ? (
-          <DeviceAuthPage appName="FoundryKit" mode="device" />
+          <DeviceAuthPage appName={APP_NAME} mode="device" />
         ) : window.location.pathname === '/auth/authorize' ? (
-          <DeviceAuthPage appName="FoundryKit" mode="pkce" />
+          <DeviceAuthPage appName={APP_NAME} mode="pkce" />
         ) : window.location.pathname === '/auth/success' ? (
           <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col justify-center gap-4 p-6 text-center">
             <h1 className="text-2xl font-bold">Authorization complete</h1>
@@ -71,12 +73,12 @@ export function App() {
               You can close this tab and return to your application or terminal.
             </p>
             <a href="/" className="text-sm font-medium text-tint underline">
-              Back to FoundryKit
+              Back to {APP_NAME}
             </a>
           </main>
         ) : (
           <SecuritySettings
-            appName="FoundryKit"
+            appName={APP_NAME}
             onSignedOut={() => {
               setAuthState('login_required')
             }}

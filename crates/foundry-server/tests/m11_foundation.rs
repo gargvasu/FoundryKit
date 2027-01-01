@@ -895,3 +895,226 @@ fn compatibility_config_validation_rejects_invalid_policies() {
     bad_ver.server_version = "bad version!".into();
     assert!(bad_ver.validate().is_err());
 }
+
+#[tokio::test]
+async fn trusted_proxy_and_cli_source_ip_separation() {
+    for (hops, expected_initial, expected_latest) in [
+        // Direct peer: spoofed X-Forwarded-For MUST be ignored -> peer 127.0.0.1 recorded.
+        (0usize, "127.0.0.1", "127.0.0.1"),
+        // Trusted 1-hop proxy: right-most X-Forwarded-For honored; browser approval IP ignored.
+        (1usize, "203.0.113.99", "203.0.113.42"),
+    ] {
+        let dir = temp_dir(&format!("m12-ip-{hops}"));
+        let db = SharedDb::open(&dir.join("app.db"), SyncMode::Normal).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://localhost:{}", addr.port());
+        let auth_origin = Origin::parse("localhost", &base).unwrap();
+        let auth = Arc::new(Auth::new(db.clone(), &auth_origin, "M12IpTest", None).unwrap());
+        let setup_code = auth.take_initial_setup_code().unwrap();
+
+        let cfg = ServerConfig {
+            app_name: "m12iptest".into(),
+            bind: addr,
+            data_dir: dir.clone(),
+            origin: AppOrigin::parse("localhost", &base).unwrap(),
+            log_filter: "error".into(),
+            log_format: foundry_server::config::LogFormat::Human,
+            trusted_proxy_hops: hops,
+            max_concurrency: 16,
+            request_timeout_secs: 10,
+        };
+        let shared = AuthShared {
+            auth: auth.clone(),
+            broker: Arc::new(EphemeralAuthBroker::new()),
+            cookies: CookiePolicy::new(
+                "m12iptest",
+                base.as_str(),
+                false,
+                ABSOLUTE_TIMEOUT_MS / 1000,
+            ),
+            auth_limiter: RateLimiter::new(RateLimitRule::auth_default()),
+            api_limiter: RateLimiter::new(RateLimitRule::api_default()),
+            trusted_proxy_hops: hops,
+        };
+        let api = Router::new()
+            .route("/ping", get(|| async { Json(json!({ "ok": true })) }))
+            .layer(from_fn_with_state(
+                (shared.clone(), AuthPolicy::require_scopes(&["read"])),
+                require_policy,
+            ));
+        let compat = CompatibilityConfig::default_for("m12iptest", "0.2.0");
+        let app = build_app_router_with_compat::<TestAssets>(
+            &cfg,
+            auth.clone(),
+            api,
+            FoundryApiDoc::openapi(),
+            &compat,
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::builder()
+            .resolve("localhost", addr)
+            .build()
+            .unwrap();
+
+        // Enroll owner.
+        let start_txt = http
+            .post(format!("{base}/api/v1/auth/register/start"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "setup_code": setup_code, "label": "Owner" }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let start: Value = serde_json::from_str(&start_txt).unwrap();
+        let mut soft = SoftPasskey::new(true);
+        let ccr = serde_json::from_value(start["options"].clone()).unwrap();
+        let reg = soft
+            .do_registration(reqwest::Url::parse(&base).unwrap(), ccr)
+            .unwrap();
+        let fin = http
+            .post(format!("{base}/api/v1/auth/register/finish"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "token": start["token"], "credential": reg }).to_string())
+            .send()
+            .await
+            .unwrap();
+        let cookie = fin.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Start device auth.
+        let dev_txt = http
+            .post(format!("{base}/api/v1/auth/device/start"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "device_label": "IP CLI", "scopes": ["read"] }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let dev: Value = serde_json::from_str(&dev_txt).unwrap();
+        let user_code = dev["user_code"].as_str().unwrap();
+        let device_code = dev["device_code"].as_str().unwrap();
+
+        // Fresh WebAuthn proof bound to device approval.
+        let rs_txt = http
+            .post(format!("{base}/api/v1/auth/reauth/start"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let rs: Value = serde_json::from_str(&rs_txt).unwrap();
+        let opts = serde_json::from_value(rs["options"].clone()).unwrap();
+        let assertion = soft
+            .do_authentication(reqwest::Url::parse(&base).unwrap(), opts)
+            .unwrap();
+        let rf_txt = http
+            .post(format!("{base}/api/v1/auth/reauth/finish"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                json!({
+                    "token": rs["token"],
+                    "credential": assertion,
+                    "binding": {
+                        "request_kind": "device",
+                        "request_id": user_code,
+                        "granted_scopes": ["read"]
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let rf: Value = serde_json::from_str(&rf_txt).unwrap();
+        let proof = rf["fresh_auth_proof"].as_str().unwrap();
+
+        // Browser approves from a DISTINCT IP (must NOT be recorded as CLI source IP).
+        let appr = http
+            .post(format!("{base}/api/v1/auth/device/approve"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, &base)
+            .header("x-forwarded-for", "203.0.113.5")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "user_code": user_code, "fresh_auth_proof": proof }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(appr.status(), StatusCode::OK);
+
+        // CLI polls with spoofed/proxy X-Forwarded-For -> captures initial_source_ip.
+        let poll_txt = http
+            .post(format!("{base}/api/v1/auth/device/poll"))
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.99")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "device_code": device_code }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let poll: Value = serde_json::from_str(&poll_txt).unwrap();
+        let cli_id = poll["cli_id"].as_str().unwrap();
+        let token = poll["token"].as_str().unwrap();
+
+        // Authenticated CLI request from a new IP updates latest_source_ip (preserving initial).
+        let ping = http
+            .get(format!("{base}/api/v1/ping"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-forwarded-for", "203.0.113.42")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping.status(), StatusCode::OK);
+
+        let info_txt = http
+            .get(format!("{base}/api/v1/auth/cli/{cli_id}"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let info: Value = serde_json::from_str(&info_txt).unwrap();
+        assert_eq!(info["initial_source_ip"], expected_initial);
+        assert_eq!(info["latest_source_ip"], expected_latest);
+        assert_ne!(info["initial_source_ip"], "203.0.113.5");
+        assert_ne!(info["latest_source_ip"], "203.0.113.5");
+
+        server.abort();
+        db.shutdown();
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

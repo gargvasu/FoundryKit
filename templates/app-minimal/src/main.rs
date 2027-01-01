@@ -259,7 +259,11 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(app = %config.app_name, addr = %config.bind, "listening");
-    let res = axum::serve(listener, app).await;
+    let res = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await;
     db.shutdown();
     if let Err(err) = res {
         tracing::error!(error = %err, "server error");

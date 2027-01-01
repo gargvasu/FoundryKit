@@ -687,8 +687,13 @@ struct DevicePollBody {
     device_code: String,
 }
 
-async fn device_poll(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes) -> Response {
-    let key = client_ip_key(&headers, None, s.trusted_proxy_hops);
+async fn device_poll(
+    State(s): State<AuthShared>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key = client_ip_key(&headers, peer.map(|c| c.0.0.ip()), s.trusted_proxy_hops);
     if let Err(r) = check_rate_limit(&s.auth_limiter, &format!("poll:{key}")) {
         return r;
     }
@@ -723,10 +728,11 @@ async fn device_poll(State(s): State<AuthShared>, headers: HeaderMap, body: Byte
             token,
             scopes,
         }) => {
-            if let Err(err) = s
-                .auth
-                .db()
-                .with_conn(|c| foundry_auth::record_credential_source_ip(c, &cli_id, &key, now))
+            if key != "unknown"
+                && let Err(err) = s
+                    .auth
+                    .db()
+                    .with_conn(|c| foundry_auth::record_credential_source_ip(c, &cli_id, &key, now))
             {
                 tracing::warn!(error = %err, "failed to record initial device source ip");
             }
@@ -1053,8 +1059,13 @@ struct PkceTokenResp {
     scopes: Vec<String>,
 }
 
-async fn pkce_exchange(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes) -> Response {
-    let key = client_ip_key(&headers, None, s.trusted_proxy_hops);
+async fn pkce_exchange(
+    State(s): State<AuthShared>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key = client_ip_key(&headers, peer.map(|c| c.0.0.ip()), s.trusted_proxy_hops);
     if let Err(r) = check_rate_limit(&s.auth_limiter, &format!("pkce_ex:{key}")) {
         return r;
     }
@@ -1064,9 +1075,11 @@ async fn pkce_exchange(State(s): State<AuthShared>, headers: HeaderMap, body: By
     };
     match s.broker.exchange_pkce(&req.code, &req.code_verifier) {
         Ok((cli_id, token, scopes)) => {
-            if let Err(err) = s.auth.db().with_conn(|c| {
-                foundry_auth::record_credential_source_ip(c, &cli_id, &key, now_unix_ms())
-            }) {
+            if key != "unknown"
+                && let Err(err) = s.auth.db().with_conn(|c| {
+                    foundry_auth::record_credential_source_ip(c, &cli_id, &key, now_unix_ms())
+                })
+            {
                 tracing::warn!(error = %err, "failed to record initial pkce source ip");
             }
             Json(PkceTokenResp {

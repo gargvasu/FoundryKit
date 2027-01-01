@@ -24,6 +24,7 @@ shift
 }
 
 OUT_DIR=""
+DISPLAY_NAME=""
 FOUNDRY_PATH="../.."
 FOUNDRY_GIT=""
 FOUNDRY_REV=""
@@ -34,6 +35,7 @@ WITH_DEPLOY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) OUT_DIR=${2:?missing --dir}; shift 2 ;;
+    --display-name) DISPLAY_NAME=${2:?missing --display-name}; shift 2 ;;
     --foundry-path) FOUNDRY_PATH=${2:?missing --foundry-path}; shift 2 ;;
     --foundry-git) FOUNDRY_GIT=${2:?missing --foundry-git}; shift 2 ;;
     --foundry-rev) FOUNDRY_REV=${2:?missing --foundry-rev}; shift 2 ;;
@@ -189,6 +191,20 @@ if [ "$WITH_WEB" -eq 1 ]; then
   mkdir -p "$DEST/web"
   cp -R "$REPO_ROOT/web-template/." "$DEST/web/"
   rm -rf "$DEST/web/node_modules" "$DEST/web/dist"
+  APP_DISPLAY=${DISPLAY_NAME:-$APP_SLUG}
+  # Escape sed replacement delimiters safely.
+  ESCAPED_DISPLAY=$(printf '%s' "$APP_DISPLAY" | sed -e 's/[&|\\]/\\&/g' -e "s/'/\\\\'/g")
+  if [ -f "$DEST/web/src/App.tsx" ]; then
+    sed -e "s|const APP_NAME = 'FoundryKit'|const APP_NAME = '${ESCAPED_DISPLAY}'|g" \
+        "$DEST/web/src/App.tsx" >"$DEST/web/src/App.tsx.tmp"
+    mv "$DEST/web/src/App.tsx.tmp" "$DEST/web/src/App.tsx"
+  fi
+  if [ -f "$DEST/web/index.html" ]; then
+    ESCAPED_HTML=$(printf '%s' "$APP_DISPLAY" | sed -e 's/[&|\\]/\\&/g')
+    sed -e "s|<title>FoundryKit App</title>|<title>${ESCAPED_HTML}</title>|g" \
+        "$DEST/web/index.html" >"$DEST/web/index.html.tmp"
+    mv "$DEST/web/index.html.tmp" "$DEST/web/index.html"
+  fi
 fi
 
 if [ "$WITH_DEPLOY" -eq 1 ]; then
