@@ -565,12 +565,40 @@ async fn create_api_key(
     Ok((StatusCode::CREATED, Json(issued)))
 }
 
+#[derive(Deserialize, Default)]
+struct RotateApiKeyBody {
+    #[serde(default)]
+    fresh_auth_proof: Option<String>,
+}
+
 async fn rotate_api_key(
     State(s): State<AuthShared>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<foundry_auth::IssuedApiKey>, ApiError> {
-    require_owner_session(&s, &headers)?;
+    let session = require_owner_session(&s, &headers)?;
+    let req: RotateApiKeyBody = if body.is_empty() {
+        RotateApiKeyBody::default()
+    } else {
+        parse(&body)?
+    };
+    let proof = req
+        .fresh_auth_proof
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| map_auth_error(AuthError::ReauthRequired))?;
+    s.broker
+        .consume_fresh_proof(
+            proof,
+            hash_session(&session),
+            "api_key_rotate",
+            &id,
+            &[],
+            None,
+            None,
+        )
+        .map_err(map_auth_error)?;
     let now = now_unix_ms();
     s.auth
         .db()

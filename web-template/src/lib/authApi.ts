@@ -168,11 +168,11 @@ export const authApi = {
       ...(freshAuthProof ? { fresh_auth_proof: freshAuthProof } : {}),
       ...(expiresAtMs !== undefined ? { expires_at_ms: expiresAtMs } : {}),
     }),
-  rotateApiKey: (id: string) =>
+  rotateApiKey: (id: string, freshAuthProof?: string) =>
     request<IssuedApiKey>(
       'POST',
       `/v1/auth/api-keys/${encodeURIComponent(id)}/rotate`,
-      {},
+      freshAuthProof ? { fresh_auth_proof: freshAuthProof } : {},
     ),
   revokeApiKey: (id: string) =>
     request<undefined>('DELETE', `/v1/auth/api-keys/${encodeURIComponent(id)}`),

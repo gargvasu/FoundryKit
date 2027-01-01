@@ -848,7 +848,12 @@ export function SecuritySettings({
                     disabled={busy}
                     onClick={() => {
                       void runAction(async () => {
-                        setIssuedKey(await authApi.rotateApiKey(k.id))
+                        const proof = await reauthenticateWithPasskey({
+                          request_kind: 'api_key_rotate',
+                          request_id: k.id,
+                          granted_scopes: [],
+                        })
+                        setIssuedKey(await authApi.rotateApiKey(k.id, proof))
                       })
                     }}
                   >

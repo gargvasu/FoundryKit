@@ -303,6 +303,45 @@ async fn openapi_protected_origin_enforced_and_cli_flows_work() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // API key rotate without fresh_auth_proof MUST fail closed (403 reauth_required).
+    let (st, _, err) = req(
+        &base,
+        &http,
+        reqwest::Method::POST,
+        &format!("/api/v1/auth/api-keys/{key_id}/rotate"),
+        Some(&cookie),
+        Some(&base),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["code"], "reauth_required");
+
+    // API key rotate with request-bound fresh WebAuthn proof succeeds.
+    let rotate_proof = reauth_proof(
+        &base,
+        &http,
+        &cookie,
+        &mut pk,
+        json!({
+            "request_kind": "api_key_rotate",
+            "request_id": key_id
+        }),
+    )
+    .await;
+    let (st, _, rotated) = req(
+        &base,
+        &http,
+        reqwest::Method::POST,
+        &format!("/api/v1/auth/api-keys/{key_id}/rotate"),
+        Some(&cookie),
+        Some(&base),
+        Some(json!({ "fresh_auth_proof": rotate_proof })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rotated["token"].as_str().unwrap().starts_with("fk_"));
+
     let (st, _, _) = req(
         &base,
         &http,

@@ -133,7 +133,7 @@ export async function signInWithPasskey(): Promise<AuthState> {
 }
 
 export interface FreshAuthBinding {
-  request_kind: 'device' | 'pkce' | 'api_key'
+  request_kind: 'device' | 'pkce' | 'api_key' | 'api_key_rotate'
   request_id: string
   granted_scopes: string[]
   expires_at_ms?: number
