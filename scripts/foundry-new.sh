@@ -38,4 +38,6 @@ for file in Cargo.toml src/main.rs; do
       "$TEMPLATE/$file" >"$DEST/$file"
 done
 
+cp "$REPO_ROOT/rust-toolchain.toml" "$DEST/rust-toolchain.toml"
+
 echo "foundry-new: created independent app '$APP_SLUG' at $DEST"

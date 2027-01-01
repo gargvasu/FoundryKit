@@ -38,7 +38,7 @@ git diff --cached --name-only | check_paths "staged files"
 # 3. Redacted content pattern scan (prints rule + file/commit only, NEVER matched content).
 PATTERNS=(
   "private_key:-----BEGIN (EC |RSA |OPENSSH )?PRIVATE KEY-----"
-  "age_secret_key:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]+"
+  "age_secret_key:AGE-SECRET-KEY-(PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]+"
   "apple_auth_key_id:AuthKey_[A-Z0-9]{10}\.p8"
   "jwt_token:eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}"
   "nextcloud_app_pw:BYOS_IT_APP_PASSWORD=['\"]?[A-Za-z0-9-]{20,}"
@@ -90,7 +90,7 @@ for marker in "BEGIN PRIVATE KEY" "BEGIN EC PRIVATE KEY"; do
     report "git history commit $commit contains sensitive marker (redacted)"
   done
 done
-for commit in $(git log --all -G "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}" --pretty=format:'%h' -- . ':!scripts/secrets-check.sh' ':!crates/*/tests/*' 2>/dev/null || true); do
+for commit in $(git log --all -G "AGE-SECRET-KEY-(PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}" --pretty=format:'%h' -- . ':!scripts/secrets-check.sh' ':!crates/*/tests/*' 2>/dev/null || true); do
   report "git history commit $commit contains age secret key material (redacted)"
 done
 

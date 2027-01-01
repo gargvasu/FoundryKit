@@ -1,6 +1,6 @@
 //! Minimal independently generated FoundryKit application (`__APP_SLUG__`).
 //! Demonstrates SQLite domain migrations, atomic audit events, scoped Bearer auth,
-//! passkey/session protection, and single-binary startup without any DayPlan dependency.
+//! passkey/session protection, and single-binary startup.
 
 use std::process::ExitCode;
 use std::sync::Arc;
