@@ -1,0 +1,4 @@
+# Example cron schedule for daily encrypted Git backups (install manually on your host).
+# Keep credentials and keys strictly outside public repositories with mode 0600.
+#
+# 15 3 * * * APP_NAME=myapp DB_PATH=/srv/myapp/data/db/app.db BACKUP_REPO_DIR=/srv/myapp-backups AGE_RECIPIENT=age1EXAMPLE_PUBLIC_KEY_ONLY FOUNDRY_ADMIN_BIN=/usr/local/bin/foundry-admin /srv/myapp/scripts/backup.sh >>/var/log/myapp-backup.log 2>&1
