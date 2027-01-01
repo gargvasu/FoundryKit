@@ -528,6 +528,18 @@ struct DeviceStartBody {
     metadata: Option<foundry_auth::ClientMetadata>,
 }
 
+#[derive(Serialize)]
+struct DeviceStartHttpResponse {
+    device_code: String,
+    user_code: String,
+    expires_in_secs: u64,
+    interval_secs: u64,
+    expires_in: u64,
+    interval: u64,
+    verification_uri: String,
+    verification_uri_complete: String,
+}
+
 async fn device_start(State(s): State<AuthShared>, headers: HeaderMap, body: Bytes) -> Response {
     let key = client_ip_key(&headers, None, s.trusted_proxy_hops);
     if let Err(r) = check_rate_limit(&s.auth_limiter, &format!("dev:{key}")) {
@@ -547,7 +559,23 @@ async fn device_start(State(s): State<AuthShared>, headers: HeaderMap, body: Byt
             now,
         )
     }) {
-        Ok(started) => Json(started).into_response(),
+        Ok(started) => {
+            let base = s.cookies.origin.trim_end_matches('/');
+            let verification_uri = format!("{base}/auth/device");
+            let verification_uri_complete =
+                format!("{verification_uri}?user_code={}", started.user_code);
+            Json(DeviceStartHttpResponse {
+                device_code: started.device_code,
+                user_code: started.user_code,
+                expires_in_secs: started.expires_in_secs,
+                interval_secs: started.interval_secs,
+                expires_in: started.expires_in_secs,
+                interval: started.interval_secs,
+                verification_uri,
+                verification_uri_complete,
+            })
+            .into_response()
+        }
         Err(e) => map_auth_error(e).into_response(),
     }
 }

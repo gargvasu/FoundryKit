@@ -183,6 +183,10 @@ pub struct DeviceAuthStartedDoc {
     pub user_code: String,
     pub expires_in_secs: u64,
     pub interval_secs: u64,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
 }
 
 #[derive(Serialize, ToSchema)]

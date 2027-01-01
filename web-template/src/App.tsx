@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { DeviceAuthPage } from '@/features/auth/DeviceAuthPage'
 import { LoginScreen } from '@/features/auth/LoginScreen'
 import { SetupScreen } from '@/features/auth/SetupScreen'
 import { SecuritySettings } from '@/features/settings/SecuritySettings'
@@ -58,14 +59,17 @@ export function App() {
           }}
         />
       )}
-      {authState === 'authenticated' && (
-        <SecuritySettings
-          appName="FoundryKit"
-          onSignedOut={() => {
-            setAuthState('login_required')
-          }}
-        />
-      )}
+      {authState === 'authenticated' &&
+        (window.location.pathname === '/auth/device' ? (
+          <DeviceAuthPage appName="FoundryKit" />
+        ) : (
+          <SecuritySettings
+            appName="FoundryKit"
+            onSignedOut={() => {
+              setAuthState('login_required')
+            }}
+          />
+        ))}
     </>
   )
 }
